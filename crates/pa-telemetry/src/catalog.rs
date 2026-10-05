@@ -273,6 +273,7 @@ pub const FEATURE_NAMES: &[&str] = &[
     "feedback",
     "factory",
     "max_context",
+    "context_search",
 ];
 
 pub const FEATURE_OUTCOMES: &[&str] = &[
@@ -766,6 +767,14 @@ const AGENT_SESSION_ENDED: EventRule = EventRule {
         ("feature_max_context_failed_count", optional(count())),
         ("feature_max_context_canceled_count", optional(count())),
         ("feature_max_context_unavailable_count", optional(count())),
+        ("feature_context_search_initiated_count", optional(count())),
+        ("feature_context_search_completed_count", optional(count())),
+        ("feature_context_search_failed_count", optional(count())),
+        ("feature_context_search_canceled_count", optional(count())),
+        (
+            "feature_context_search_unavailable_count",
+            optional(count()),
+        ),
     ],
 };
 
@@ -1113,6 +1122,14 @@ const TUI_EXIT: EventRule = EventRule {
         ("feature_max_context_failed_count", optional(count())),
         ("feature_max_context_canceled_count", optional(count())),
         ("feature_max_context_unavailable_count", optional(count())),
+        ("feature_context_search_initiated_count", optional(count())),
+        ("feature_context_search_completed_count", optional(count())),
+        ("feature_context_search_failed_count", optional(count())),
+        ("feature_context_search_canceled_count", optional(count())),
+        (
+            "feature_context_search_unavailable_count",
+            optional(count()),
+        ),
         ("input_received_count", optional(count())),
         ("input_queued_count", optional(count())),
         ("input_preparation_count", optional(count())),
