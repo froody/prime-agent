@@ -122,6 +122,8 @@ impl SessionUi {
             pending_tools: HashSet::default(),
             aborted_tools: HashSet::default(),
             last_assistant_text: None,
+            hc_seen_working: false,
+            hc_last_error: None,
             osc_sink: crate::clipboard::OscSink::Stdout,
             pending_confirm: None,
             traces: options.traces.clone(),
@@ -497,6 +499,10 @@ impl SessionUi {
                 .any(|flag| state.get(flag).and_then(Value::as_bool).unwrap_or(false))
         });
         self.turn_active = streaming;
+        if streaming {
+            self.hc_seen_working = true;
+            self.hc_last_error = None;
+        }
         self.streaming_index = None;
         // The turn-end watermark restarts only when the mounted session CHANGES: an end owed by the
         // detached session's stream must not pin the watermark (without the reset a later prompt's
@@ -505,6 +511,8 @@ impl SessionUi {
         if mounted_session_changes {
             self.turn_ends_seen = 0;
             self.last_prompt_turn_end = 0;
+            self.hc_seen_working = streaming;
+            self.hc_last_error = None;
         }
         // The stash state follows the stable id of the session now rendered: the initial attach and
         // every in-place switch rebind through here.

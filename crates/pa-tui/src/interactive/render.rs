@@ -89,6 +89,7 @@ pub(super) enum Renderer {
         /// respawns the session reader around the child run.
         ui_tx: mpsc::UnboundedSender<UiInput>,
         exit_guard: ExitGuard,
+        hc_reporter: Box<crate::osc7501::Osc7501Reporter>,
     },
     Headless {
         width: u16,
@@ -197,6 +198,8 @@ impl Renderer {
                 // Enable bracketed paste before the reader starts. On a fresh alternate
                 // screen, Kitty setup waits until the first draw finishes painting.
                 crate::enhanced_keys::enable(&mut std::io::stdout())?;
+                let mut hc_reporter = crate::osc7501::Osc7501Reporter::terminal();
+                hc_reporter.report(crate::osc7501::StatusReport::idle());
                 spawn_session_reader(ui_tx.clone(), exit_guard.clone());
                 let terminal = Terminal::new(crate::hyperlinks::stdout_backend())?;
                 // The adopted buffer still holds the previous view's frame, so the clear escape
@@ -208,6 +211,7 @@ impl Renderer {
                     mouse,
                     ui_tx,
                     exit_guard,
+                    hc_reporter: Box::new(hc_reporter),
                 })
             }
             UiMode::Headless(plan) => {
@@ -337,7 +341,12 @@ impl Renderer {
     /// Take the terminal back after a suspended client command.
     pub(super) fn resume(&mut self) -> Result<()> {
         match self {
-            Renderer::Terminal { term, mouse, .. } => {
+            Renderer::Terminal {
+                term,
+                mouse,
+                hc_reporter,
+                ..
+            } => {
                 // The raw re-arm's `cfmakeraw` write clears IXON - the kernel's one trigger
                 // for lifting a pending Ctrl+S stop - so a stop armed at the shell never holds
                 // the resume's repaint.
@@ -357,6 +366,7 @@ impl Renderer {
                 }
                 // A fresh full redraw: the suspended command left arbitrary output behind.
                 term.clear()?;
+                hc_reporter.force_republish();
                 Ok(())
             }
             Renderer::Headless { .. } => Ok(()),
@@ -391,6 +401,12 @@ impl Renderer {
 
     /// Whether this run owns a real terminal (the force-quit guard arms on terminal runs; headless
     /// verification keeps deterministic teardown).
+    pub(super) fn report_hc_status(&mut self, session: &SessionUi, view: &AgentView) {
+        if let Self::Terminal { hc_reporter, .. } = self {
+            hc_reporter.report(session.hc_status_report(view));
+        }
+    }
+
     pub(super) fn is_terminal(&self) -> bool {
         matches!(self, Renderer::Terminal { .. })
     }

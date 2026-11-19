@@ -855,6 +855,7 @@ async fn run_interactive_surface(
     // (a closed receiver resolves instantly and forever, which would hot-spin the select).
     let mut events = Some(events);
 
+    renderer.report_hc_status(&session, &view);
     'run: while running {
         if !session.dirty {
             session.spawn_transcript_page(&mut view);
@@ -1022,6 +1023,7 @@ async fn run_interactive_surface(
                 }
                 match input {
                     UiInput::Key(key) => {
+                        session.acknowledge_hc_status(&view);
                         session.stop_selection_auto_scroll();
                         match session.handle_key(key, &mut view, &mut running).await {
                             Ok(()) => {}
@@ -1129,6 +1131,7 @@ async fn run_interactive_surface(
                         }
                     }
                     UiInput::Paste(text) => {
+                        session.acknowledge_hc_status(&view);
                         session.stop_selection_auto_scroll();
                         // The inline auth panel owns the frame: the paste lands in its field, never
                         // in the editor.
@@ -1192,6 +1195,7 @@ async fn run_interactive_surface(
                 // Paint the handled input in this iteration: the select below can otherwise wait
                 // out its 50ms tick before the next draw, felt as keystroke-to-render lag. A
                 // handoff paints nothing: the next surface owns the pane.
+                renderer.report_hc_status(&session, &view);
                 if let Some(renderer) = renderer
                     .is_terminal_mut()
                     .filter(|_| !chunk_end || session.dirty)
@@ -1757,6 +1761,7 @@ async fn run_interactive_surface(
         // after the select, right before the paint — because a loop-top refresh goes stale across
         // the select's sleep: the expiry wake would repaint the hint with the pre-sleep value.
         view.chrome.tray_override = session.tray_override(&view);
+        renderer.report_hc_status(&session, &view);
 
         // The frame gate: at most one render per MIN_RENDER_INTERVAL_MS — every state change inside
         // the window coalesces into the next frame (a stream burst renders at most one frame per

@@ -387,11 +387,13 @@ impl SessionUi {
         }
     }
 
-    fn apply_update(&mut self, update: TurnUpdate, view: &mut AgentView) {
+    pub(super) fn apply_update(&mut self, update: TurnUpdate, view: &mut AgentView) {
         match update {
             TurnUpdate::TurnStarted => {
                 self.turn_active = true;
                 self.turn_error_shown = false;
+                self.hc_seen_working = true;
+                self.hc_last_error = None;
                 // A new turn also settles leftovers from a lost turn-end frame.
                 crate::snapshot::settle_pending_tool_cards(
                     view,
@@ -403,6 +405,7 @@ impl SessionUi {
                 self.start_loader(view);
             }
             TurnUpdate::UserMessage(text) => {
+                self.hc_last_error = None;
                 match crate::custom_message::skill_invocation_entries(&text) {
                     Some(entries) => {
                         for entry in entries {
@@ -502,11 +505,16 @@ impl SessionUi {
                 self.aborted_tools.clear();
                 // A provider failure already surfaced through the failed assistant message
                 // or the retry-exhausted banner; the turn result error is only a backstop.
-                if let (Some(error), false) = (error, self.turn_error_shown) {
-                    view.push_entry(ChatEntry::Status {
-                        text: format!("turn failed: {error}"),
-                        kind: StatusKind::Warning,
-                    });
+                if let Some(error) = error {
+                    if self.hc_last_error.is_none() {
+                        self.hc_last_error = Some(error.clone());
+                    }
+                    if !self.turn_error_shown {
+                        view.push_entry(ChatEntry::Status {
+                            text: format!("turn failed: {error}"),
+                            kind: StatusKind::Warning,
+                        });
+                    }
                 }
             }
             TurnUpdate::AutoRetryStart {
@@ -521,6 +529,8 @@ impl SessionUi {
                 // (operator ruling 2026-09-23): the just-failed attempt's error row leaves the chat
                 // — the transient loader line is the ONE error shown while the episode runs, and
                 // the durable outcome row replaces it at the settle.
+                self.hc_seen_working = true;
+                self.hc_last_error = None;
                 pop_superseded_attempt_row(view);
                 view.retry = Some(RetryState {
                     attempt,
@@ -537,8 +547,9 @@ impl SessionUi {
                 restored_model,
             } => {
                 view.retry = None;
-                if final_error.is_some() {
+                if let Some(final_error) = final_error.as_deref() {
                     self.turn_error_shown = true;
+                    self.hc_last_error = Some(final_error.to_string());
                     // The give-up's final attempt is superseded by the ONE terminal line.
                     pop_superseded_attempt_row(view);
                 }
@@ -556,6 +567,8 @@ impl SessionUi {
             } => {
                 // The compaction loader replaces the working loader; the generation bump retires
                 // every in-flight abort outcome from an earlier run's loader.
+                self.hc_seen_working = true;
+                self.hc_last_error = None;
                 view.working = None;
                 view.compaction_generation += 1;
                 view.compaction = Some(CompactionState {
@@ -894,6 +907,9 @@ impl SessionUi {
             None => error,
         };
         self.turn_error_shown = true;
+        if !error.aborted {
+            self.hc_last_error = Some(error.text.clone());
+        }
         if let Some(index) = open {
             view.prepare_entry_mutation(index);
             if let Some(ChatEntry::Assistant(entry)) = view.chat.get_mut(index) {

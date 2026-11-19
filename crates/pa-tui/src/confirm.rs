@@ -29,6 +29,12 @@ pub struct ConfirmPanel {
 }
 
 impl ConfirmPanel {
+    /// The confirm prompt's title.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
     /// The Yes/No confirm of a pending question (`title`, `message`).
     pub fn yes_no(title: &str, message: &str) -> Self {
         ConfirmPanel {

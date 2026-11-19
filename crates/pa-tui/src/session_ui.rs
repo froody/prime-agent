@@ -262,6 +262,8 @@ pub(crate) struct SessionUi {
     /// frames land on nothing (a new assistant message re-arms a reused id).
     aborted_tools: std::collections::HashSet<String>,
     pub(crate) last_assistant_text: Option<String>,
+    hc_seen_working: bool,
+    hc_last_error: Option<String>,
     pub(crate) osc_sink: crate::clipboard::OscSink,
     pending_confirm: Option<PendingConfirm>,
     traces: Option<crate::traces::TracesCommandsHandle>,
@@ -690,6 +692,52 @@ impl SessionUi {
         ))
     }
 
+    /// Current terminal-scoped status for herdr-core (`hc`) OSC 7501.
+    pub(crate) fn hc_status_report(&self, view: &AgentView) -> crate::osc7501::StatusReport {
+        if view.auth_panel.is_some() || view.provider_auth.is_some() {
+            return crate::osc7501::StatusReport::blocked(
+                crate::osc7501::BlockedKind::Auth,
+                None,
+            );
+        }
+        if let Some(confirm) = view.confirm.as_ref() {
+            return crate::osc7501::StatusReport::blocked(
+                crate::osc7501::BlockedKind::Question,
+                Some(confirm.title()),
+            );
+        }
+        if self.is_hc_working(view) {
+            return crate::osc7501::StatusReport::working();
+        }
+        if let Some(error) = self.hc_last_error.as_deref() {
+            return crate::osc7501::StatusReport::error(Some(error));
+        }
+        if self.hc_seen_working {
+            return crate::osc7501::StatusReport::done();
+        }
+        crate::osc7501::StatusReport::idle()
+    }
+
+    /// Clear post-run `done`/`error` once the user interacts with a settled pane.
+    pub(crate) fn acknowledge_hc_status(&mut self, view: &AgentView) {
+        if !self.is_hc_working(view)
+            && view.confirm.is_none()
+            && view.auth_panel.is_none()
+            && view.provider_auth.is_none()
+        {
+            self.hc_seen_working = false;
+            self.hc_last_error = None;
+        }
+    }
+
+    fn is_hc_working(&self, view: &AgentView) -> bool {
+        self.turn_active
+            || view.working.is_some()
+            || view.compaction.is_some()
+            || view.retry.is_some()
+            || view.share_loader.is_some()
+    }
+
     pub(crate) fn prompt_submits_in_flight(&self) -> usize {
         self.prompt_in_flight
     }
@@ -776,5 +824,185 @@ mod loader_anchor_tests {
             rewound > u128::from(now_ms - 10_000),
             "the placeholder anchors at its wall time, not the re-attach instant: {rewound}ms"
         );
+    }
+}
+
+#[cfg(test)]
+mod hc_status_tests {
+    use super::{ActivityUpdates, AgentView, DaemonClient, SessionSelection, SessionUi};
+    use crate::confirm::ConfirmPanel;
+    use crate::snapshot::TurnUpdate;
+    use crate::osc7501::{BlockedKind, StatusReport};
+    use serde_json::{json, Value};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn hc_status_tracks_working_done_error_retry_abort_and_confirm() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("hc_status.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                write
+                    .write_all(b"{\"type\":\"daemon_hello\",\"protocol\":{\"name\":\"prime-agent.daemon\",\"version\":7},\"serverCapabilities\":[],\"clientId\":\"mock\"}\n")
+                    .await
+                    .unwrap();
+                let mut lines = BufReader::new(read).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let kind = request["command"]["type"].as_str().unwrap();
+                    let data = match kind {
+                        "attach" => json!({
+                            "activeSessionId": "s1",
+                            "snapshot": {
+                                "activeSessionId": "s1",
+                                "summary": {"id": "s1", "cwd": "/tmp"},
+                                "state": {"sessionId": "s1", "cwd": "/tmp", "isStreaming": false, "leafId": "leaf"},
+                                "messages": [],
+                                "historyBeforeEntryId": null,
+                                "lastEventSequence": 0,
+                            },
+                            "replay": {"status": "complete", "toSequence": 0},
+                            "lastEventSequence": 0,
+                        }),
+                        _ => json!({}),
+                    };
+                    let mut reply = serde_json::to_vec(&json!({
+                        "type": "response",
+                        "id": request["id"],
+                        "command": kind,
+                        "success": true,
+                        "data": data,
+                    }))
+                    .unwrap();
+                    reply.push(b'\n');
+                    write.write_all(&reply).await.unwrap();
+                }
+            });
+
+            let mut options =
+                crate::interactive::tests::options(crate::interactive::ModelSelection::default());
+            options.socket_path = socket.clone();
+            options.session = SessionSelection::Attach("s1".to_string());
+            let (client, _events) = DaemonClient::connect(&socket).await.unwrap();
+            let mut session = SessionUi::open(
+                client,
+                &options,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                ActivityUpdates {
+                    heartbeats: mpsc::unbounded_channel().0,
+                    bash: mpsc::unbounded_channel().0,
+                    factory: mpsc::unbounded_channel().0,
+                    commands: mpsc::unbounded_channel().0,
+                },
+                mpsc::unbounded_channel().0,
+            )
+            .await
+            .unwrap();
+            let mut view = AgentView::new(crate::theme::Theme::builtin("dark", crate::theme::ColorMode::TrueColor));
+
+            // Initially idle.
+            assert_eq!(session.hc_status_report(&view), StatusReport::idle());
+
+            // Working -> Done -> acknowledged Idle.
+            session.apply_update(TurnUpdate::TurnStarted, &mut view);
+            assert_eq!(session.hc_status_report(&view), StatusReport::working());
+            session.apply_update(TurnUpdate::TurnEnded { error: None }, &mut view);
+            session.apply_update(TurnUpdate::Idle, &mut view);
+            assert_eq!(session.hc_status_report(&view), StatusReport::done());
+            session.acknowledge_hc_status(&view);
+            assert_eq!(session.hc_status_report(&view), StatusReport::idle());
+
+            // Provider error followed by auto-retry stays working; retry failure settles to error.
+            session.apply_update(TurnUpdate::TurnStarted, &mut view);
+            session.apply_update(
+                TurnUpdate::AssistantMessage {
+                    message: json!({
+                        "role": "assistant",
+                        "stopReason": "error",
+                        "errorMessage": "rate limit",
+                        "content": [],
+                    }),
+                    streaming: false,
+                    stream_event: None,
+                },
+                &mut view,
+            );
+            session.apply_update(
+                TurnUpdate::AutoRetryStart {
+                    attempt: 1,
+                    max_attempts: 3,
+                    delay_ms: 1000,
+                    error_message: "rate limit".to_string(),
+                    reason: crate::snapshot::RetryStartReason::Quick,
+                },
+                &mut view,
+            );
+            assert_eq!(session.hc_status_report(&view), StatusReport::working());
+            session.apply_update(
+                TurnUpdate::AutoRetryEnd {
+                    success: false,
+                    attempt: 3,
+                    final_error: Some("rate limit exhausted".to_string()),
+                    restored_model: None,
+                },
+                &mut view,
+            );
+            session.apply_update(
+                TurnUpdate::TurnEnded {
+                    error: Some("rate limit exhausted".to_string()),
+                },
+                &mut view,
+            );
+            session.apply_update(TurnUpdate::Idle, &mut view);
+            assert_eq!(
+                session.hc_status_report(&view),
+                StatusReport::error(Some("rate limit exhausted"))
+            );
+            session.acknowledge_hc_status(&view);
+            assert_eq!(session.hc_status_report(&view), StatusReport::idle());
+
+            // User abort settles to done, not error.
+            session.apply_update(TurnUpdate::TurnStarted, &mut view);
+            session.apply_update(
+                TurnUpdate::AssistantMessage {
+                    message: json!({
+                        "role": "assistant",
+                        "stopReason": "aborted",
+                        "content": [],
+                    }),
+                    streaming: false,
+                    stream_event: None,
+                },
+                &mut view,
+            );
+            session.apply_update(TurnUpdate::TurnEnded { error: None }, &mut view);
+            session.apply_update(TurnUpdate::Idle, &mut view);
+            assert_eq!(session.hc_status_report(&view), StatusReport::done());
+
+            // Confirm panel reports blocked/question.
+            view.confirm = Some(ConfirmPanel::yes_no("Delete file?", "Confirm"));
+            assert_eq!(
+                session.hc_status_report(&view),
+                StatusReport::blocked(BlockedKind::Question, Some("Delete file?"))
+            );
+            view.confirm = None;
+
+            server.abort();
+        })
+        .await
+        .unwrap();
     }
 }
