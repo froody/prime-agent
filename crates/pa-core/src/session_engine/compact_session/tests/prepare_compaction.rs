@@ -305,3 +305,81 @@ fn prepare_compaction_boundary_fallback_and_prior_summary_guard() {
         Err(CompactSkip::TooShort)
     );
 }
+
+/// When a prior compaction retained `first_kept_entry_id` and new summarizable
+/// entries have arrived since, `prepare_compaction` must advance past that
+/// boundary even when the chars/4 estimate stays below `keep_recent_tokens` —
+/// preventing an infinite compaction loop stuck on the same `firstKeptEntryId`.
+#[test]
+fn prepare_compaction_advances_stuck_first_kept_entry_id_after_new_turns() {
+    let entries = vec![
+        raw_user_entry("m1", "retained turn one"),
+        raw_assistant_text_entry("a1", "reply one"),
+        raw_compaction_entry("c1", "m1", "prior summary"),
+        raw_user_entry("m2", "new turn two"),
+        raw_assistant_text_entry("a2", "reply two"),
+    ];
+    let preparation = prepare_compaction(&entries, 20_000).expect("must prepare");
+    assert_eq!(preparation.boundary_start, 0);
+    assert!(
+        preparation.cut.first_kept_entry_index > 0,
+        "first_kept_entry_index must advance past the prior compaction's boundary, got {}",
+        preparation.cut.first_kept_entry_index
+    );
+    assert_ne!(
+        entries[preparation.cut.first_kept_entry_index].id(),
+        Some("m1"),
+        "firstKeptEntryId must not remain stuck on m1"
+    );
+}
+
+#[test]
+fn prepare_compaction_does_not_split_onto_post_compaction_error_or_bookkeeping() {
+    let error_assistant = FileEntry::Message {
+        base: EntryBase {
+            id: Some("err1".into()),
+            parent_id: Some("o1".into()),
+            timestamp: Some("2026-01-01T00:00:05Z".into()),
+            rest: serde_json::Map::default(),
+        },
+        message: AgentMessage::Assistant(AssistantMessage {
+            content: Vec::new(),
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            model: "test-model".into(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: pa_types::ai::Usage::default(),
+            stop_reason: pa_types::ai::StopReason::Error,
+            stop_reason_raw: None,
+            error_message: Some("prompt is too long".into()),
+            timestamp: 5,
+            rest: serde_json::Map::default(),
+        }),
+    };
+    let outcome = FileEntry::CustomMessage {
+        base: EntryBase {
+            id: Some("o1".into()),
+            parent_id: Some("c1".into()),
+            timestamp: Some("2026-01-01T00:00:04Z".into()),
+            rest: serde_json::Map::default(),
+        },
+        payload: pa_types::session::CustomMessageEntry {
+            custom_type: crate::session_engine::messages::COMPACTION_OUTCOME_CUSTOM_TYPE.into(),
+            content: UserContent::Text("Auto-compacted".into()),
+            display: true,
+            details: None,
+            rest: serde_json::Map::default(),
+        },
+    };
+    let entries = vec![
+        raw_user_entry("m1", "retained turn one"),
+        raw_compaction_entry("c1", "m1", "prior summary"),
+        outcome,
+        error_assistant,
+    ];
+    let preparation = prepare_compaction(&entries, 20_000).expect("must prepare");
+    assert_eq!(preparation.cut.first_kept_entry_index, 0);
+    assert!(!preparation.cut.is_split_turn);
+}
