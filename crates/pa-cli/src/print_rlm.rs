@@ -21,7 +21,7 @@ use pa_core::session_engine::provider_adapter::model_thinking_level;
 use pa_core::session_engine::rlm_host::{
     resolve_rlm_max_depth, rlm_child_session_dir, rlm_create_session_daemonless_error,
     rlm_depth_limit_error, spawn_name_unavailable_error, RlmChildResult, RlmCreateSessionHandle,
-    RlmCreateSessionRequest, RlmDeleteSubagentResult, RlmHostFuture, RlmSpawnHandle,
+    RlmCreateSessionRequest, RlmDeleteSubagentResult, RlmHostFuture, RlmSpawnHandle, RlmSpawnKind,
     RlmSpawnRequest, RlmSubagentEntry, RlmSubagentHost,
 };
 
@@ -78,6 +78,9 @@ pub(crate) struct InlineSessionNode {
     /// The session's engine, set right after the build (the host is
     /// passed into the engine config before the engine exists).
     engine: OnceLock<Weak<SessionEngine>>,
+    /// For Decision API children, incoming `agent_message` requests queue here
+    /// instead of on a `SessionEngine`.
+    decision_inbox: OnceLock<InlineDecisionInbox>,
     /// Receipt callbacks must finish before the print tree can report quiescence.
     pending_receipts: std::sync::atomic::AtomicUsize,
     late_receipt_error: std::sync::Mutex<Option<String>>,
@@ -147,20 +150,40 @@ impl InlineSessionNode {
     }
 }
 
-/// One spawned child: its node, engine, driver task, and live state.
+/// Incoming request channel and in-flight counter for an inline Decision child.
+struct InlineDecisionInbox {
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Lightweight in-process runtime for a `kind="decision"` child (no tools, no kernel).
+struct InlineDecisionChild {
+    resolved: pa_core::session_engine::decision_api::ResolvedDecisionModel,
+    cancel: tokio_util::sync::CancellationToken,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Execution backend for one spawned inline child.
+enum InlineChildRuntime {
+    Agent {
+        engine: Arc<SessionEngine>,
+        model: Box<Model>,
+        api_key: Option<String>,
+        /// The child's retry-backoff cancel: disposal trips it, so a backoff
+        /// never outlives the child.
+        retry_cancel: Arc<PrintRetryCancel>,
+    },
+    Decision(Arc<InlineDecisionChild>),
+}
+
+/// One spawned child: its node, runtime backend, driver task, and live state.
 pub(crate) struct InlineChild {
     pub(crate) rlm_child_id: String,
     /// A factory state's child: the factory reads its settle through
     /// collect, so no terminal notice reaches the parent.
     factory: bool,
     pub(crate) node: Arc<InlineSessionNode>,
-    pub(crate) engine: Arc<SessionEngine>,
-    /// The child's model and request auth (the drive's boundary calls).
-    model: Model,
-    api_key: Option<String>,
-    /// The child's retry-backoff cancel: disposal trips it, so a backoff
-    /// never outlives the child.
-    retry_cancel: Arc<PrintRetryCancel>,
+    runtime: InlineChildRuntime,
     driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
     state: Mutex<InlineChildState>,
 }
@@ -222,6 +245,7 @@ pub(crate) fn root_node(
         parent: None,
         children: Mutex::new(Vec::new()),
         engine: OnceLock::new(),
+        decision_inbox: OnceLock::new(),
         pending_receipts: std::sync::atomic::AtomicUsize::new(0),
         late_receipt_error: std::sync::Mutex::new(None),
         activity: Notify::new(),
@@ -347,8 +371,15 @@ async fn child_is_unsettled(child: &Arc<InlineChild>) -> bool {
     {
         return true;
     }
-    let agent = child.engine.session.agent();
-    agent.has_queued_messages() || agent.state().await.is_streaming
+    match &child.runtime {
+        InlineChildRuntime::Agent { engine, .. } => {
+            let agent = engine.session.agent();
+            agent.has_queued_messages() || agent.state().await.is_streaming
+        }
+        InlineChildRuntime::Decision(decision) => {
+            decision.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
+        }
+    }
 }
 
 /// Whether inline subagent work is unsettled (TS
@@ -459,6 +490,15 @@ pub(crate) async fn drive_to_quiescence(
 /// keep listening — a settled child re-runs on a later message until it
 /// is disposed or deleted (TS `child.isSessionActive`).
 async fn drive_child(child: Arc<InlineChild>) {
+    let InlineChildRuntime::Agent {
+        engine,
+        model,
+        api_key,
+        retry_cancel,
+    } = &child.runtime
+    else {
+        return;
+    };
     // The child's turns retry transient provider failures like the root's,
     // under the child's own model; its retry events stay off the root's json
     // stream, and its backoff has its own cancel, tripped by disposal (the
@@ -467,25 +507,20 @@ async fn drive_child(child: Arc<InlineChild>) {
     let auto_retry = PrintAutoRetry::from_settings(
         &config.cwd,
         &config.agent_dir,
-        &child.model,
+        model,
         /*json_mode*/ false,
     );
     loop {
         let mut boundary = TurnBoundary::new(/*json_mode*/ false)
-            .with_auto_retry(auto_retry.clone(), Arc::clone(&child.retry_cancel));
-        let run_error = drive_to_quiescence(
-            &child.node,
-            &child.engine,
-            &mut boundary,
-            &child.model,
-            child.api_key.clone(),
-        )
-        .await
-        .err();
+            .with_auto_retry(auto_retry.clone(), Arc::clone(retry_cancel));
+        let run_error =
+            drive_to_quiescence(&child.node, engine, &mut boundary, model, api_key.clone())
+                .await
+                .err();
         if child.node.is_disposed() {
             return;
         }
-        settle_child(&child, run_error).await;
+        settle_child(&child, engine, run_error).await;
         // A settled child keeps listening: the enable-then-check park —
         // a delivered row that lands mid-scan still wakes the driver.
         loop {
@@ -495,7 +530,7 @@ async fn drive_child(child: Arc<InlineChild>) {
             if child.node.is_disposed() {
                 return;
             }
-            if child.engine.session.agent().has_queued_messages() {
+            if engine.session.agent().has_queued_messages() {
                 break;
             }
             notified.await;
@@ -509,18 +544,173 @@ async fn drive_child(child: Arc<InlineChild>) {
     }
 }
 
+/// Deliver a JSON decision reply back to the parent's message inbox.
+fn deliver_decision_reply(child: &Arc<InlineChild>, reply_text: &str) {
+    let Some(parent) = child.node.parent_node() else {
+        return;
+    };
+    if parent.is_disposed() || child.node.is_disposed() {
+        return;
+    }
+    let prompt = create_agent_session_message_prompt(&AgentMessagePromptPayload {
+        message: reply_text.to_string(),
+        sender_name: child.node.sender_name(),
+        from_relationship: Some(AgentFamilyRelationship::Child),
+    });
+    let id = create_agent_session_message_id();
+    let row = create_agent_session_message_row(&AgentSessionMessageRowPayload {
+        id: &id,
+        prompt: &prompt,
+        message: reply_text,
+        from: &child.node.endpoint(),
+        from_relationship: Some(AgentFamilyRelationship::Child),
+        target: Some(&parent.endpoint()),
+        timestamp: crate::util_time::now_ms(),
+    });
+    let _ = deliver_row(&parent, row);
+}
+
+/// Lightweight driver loop for a `kind="decision"` inline child: announces
+/// readiness with a null-seq reply, then serves each incoming `agent_message`
+/// directly through `serve_decision_request` (no tools, no kernel).
+async fn drive_decision_child(
+    child: Arc<InlineChild>,
+    decision: Arc<InlineDecisionChild>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    if !child.node.is_disposed() && !decision.cancel.is_cancelled() {
+        let ready = json!({
+            "type": "decision_api.decision",
+            "seq": Value::Null,
+            "note": "Decision child ready.",
+        });
+        deliver_decision_reply(&child, &ready.to_string());
+        let mut state = child.state.lock().await;
+        state.status = "done";
+        state.settled = true;
+        state.answer_text = Some("Decision child ready.".to_string());
+        state.error = None;
+        state.settled_at_ms = Some(crate::util_time::now_ms());
+        state.replied_since_task = true;
+        drop(state);
+        child.node.activity.notify_waiters();
+        if let Some(parent) = child.node.parent_node() {
+            parent.activity.notify_waiters();
+        }
+    }
+
+    loop {
+        let body = tokio::select! {
+            () = decision.cancel.cancelled() => return,
+            received = rx.recv() => match received {
+                Some(body) => body,
+                None => return,
+            },
+        };
+        if child.node.is_disposed() || decision.cancel.is_cancelled() {
+            decision
+                .in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        {
+            let mut state = child.state.lock().await;
+            state.status = "running";
+            state.settled = false;
+            state.error = None;
+            state.started_at_ms = crate::util_time::now_ms();
+            state.settled_at_ms = None;
+            state.replied_since_task = false;
+        }
+        let (seq, result) = match serde_json::from_str::<Value>(&body) {
+            Ok(mut parsed) => {
+                let seq = parsed
+                    .as_object_mut()
+                    .and_then(|object| object.remove("seq"))
+                    .unwrap_or(Value::Null);
+                let served = tokio::select! {
+                    () = decision.cancel.cancelled() => {
+                        decision
+                            .in_flight
+                            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                    res = pa_core::session_engine::decision_api::serve_decision_request(
+                        parsed,
+                        &decision.resolved,
+                    ) => res,
+                };
+                (seq, served)
+            }
+            Err(error) => (
+                Value::Null,
+                Err(anyhow::anyhow!(
+                    "a decision request must be a JSON object; the message is not JSON ({error})"
+                )),
+            ),
+        };
+        if child.node.is_disposed() || decision.cancel.is_cancelled() {
+            decision
+                .in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        match result {
+            Ok(served) => {
+                let answer_text = json!({ "action": &served.action }).to_string();
+                let reply = json!({
+                    "type": "decision_api.decision",
+                    "seq": seq,
+                    "model": decision.resolved.label(),
+                    "decision": served.action,
+                });
+                deliver_decision_reply(&child, &reply.to_string());
+                let mut state = child.state.lock().await;
+                state.status = "done";
+                state.settled = true;
+                state.answer_text = Some(answer_text);
+                state.error = None;
+                state.settled_at_ms = Some(crate::util_time::now_ms());
+                state.replied_since_task = true;
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                let reply = json!({
+                    "type": "decision_api.decision",
+                    "seq": seq,
+                    "error": message,
+                });
+                deliver_decision_reply(&child, &reply.to_string());
+                let mut state = child.state.lock().await;
+                state.status = "done";
+                state.settled = true;
+                state.error = Some(message);
+                state.settled_at_ms = Some(crate::util_time::now_ms());
+                state.replied_since_task = true;
+            }
+        }
+        decision
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        child.node.activity.notify_waiters();
+        if let Some(parent) = child.node.parent_node() {
+            parent.activity.notify_waiters();
+        }
+    }
+}
+
 /// Settle one child: capture its last assistant text as the answer,
 /// publish the terminal status, deliver the no-reply notice or the
 /// failure row to the parent, and fire the parent's activity. A terminal
 /// assistant row that stopped on a provider error settles failed like a
 /// drive error (the run path itself returns `Ok` for it).
-async fn settle_child(child: &Arc<InlineChild>, run_error: Option<String>) {
+async fn settle_child(child: &Arc<InlineChild>, engine: &SessionEngine, run_error: Option<String>) {
     // The last assistant row: its text is the answer the collect envelope
     // and the no-reply notice carry (trailing non-assistant rows are
     // skipped); a provider-error stop on it is the terminal error.
     let (answer, terminal_error) =
         if let Some(pa_types::session::AgentMessage::Assistant(assistant)) =
-            child.engine.session.last_assistant_message().await
+            engine.session.last_assistant_message().await
         {
             let text = assistant
                 .content
@@ -646,9 +836,20 @@ async fn dispose_child(child: &Arc<InlineChild>) {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         current.node.activity.notify_waiters();
-        current.engine.session.agent().abort();
-        current.retry_cancel.abort();
-        current.engine.dispose_kernel().await;
+        match &current.runtime {
+            InlineChildRuntime::Agent {
+                engine,
+                retry_cancel,
+                ..
+            } => {
+                engine.session.agent().abort();
+                retry_cancel.abort();
+                engine.dispose_kernel().await;
+            }
+            InlineChildRuntime::Decision(decision) => {
+                decision.cancel.cancel();
+            }
+        }
         if let Some(driver) = current.driver.lock().await.take() {
             let _ = driver.await;
         }
@@ -725,6 +926,98 @@ impl RlmSubagentHost for InlineHost {
                         return Err(spawn_name_unavailable_error(&name, node.depth + 1));
                     }
                 }
+            }
+            if request.kind == RlmSpawnKind::Decision {
+                if let Some(model) = request.model.as_deref() {
+                    anyhow::bail!(
+                        "The decision child's model comes from the decisionModel setting; the                          spawn carries no model (got {model:?})."
+                    );
+                }
+                if let Some(thinking) = request.thinking.as_deref() {
+                    anyhow::bail!(
+                        "The decision child's model comes from the decisionModel setting; the                          spawn carries no thinking level (got {thinking:?})."
+                    );
+                }
+                let resolved =
+                    pa_core::session_engine::decision_api::resolve_decision_model_with_override(
+                        &config.cwd,
+                        &config.agent_dir,
+                        config.decision_model.as_deref(),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                let selector = resolved.label();
+                let child_dir = rlm_child_session_dir(
+                    &config.agent_dir,
+                    node.session_file
+                        .is_some()
+                        .then(|| node.session_id.clone())
+                        .as_deref(),
+                    &child_id,
+                )?;
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let decision_child = Arc::new(InlineDecisionChild {
+                    resolved,
+                    cancel,
+                    in_flight: Arc::clone(&in_flight),
+                });
+                let decision_inbox = OnceLock::new();
+                let _ = decision_inbox.set(InlineDecisionInbox { tx, in_flight });
+                let child_node = Arc::new(InlineSessionNode {
+                    session_id: uuid::Uuid::new_v4().to_string(),
+                    session_file: None,
+                    session_dir: child_dir.display().to_string(),
+                    session_name: std::sync::Mutex::new(Some(name.clone())),
+                    spawn_gate: tokio::sync::Mutex::new(()),
+                    delivery_gate: std::sync::Mutex::new(()),
+                    depth: node.depth + 1,
+                    max_depth: node.max_depth,
+                    model_selector: std::sync::Mutex::new(Some(selector.clone())),
+                    thinking: std::sync::Mutex::new(None),
+                    parent: Some(Arc::downgrade(&node)),
+                    children: Mutex::new(Vec::new()),
+                    engine: OnceLock::new(),
+                    decision_inbox,
+                    pending_receipts: std::sync::atomic::AtomicUsize::new(0),
+                    late_receipt_error: std::sync::Mutex::new(None),
+                    activity: Notify::new(),
+                    recipe: Arc::clone(&recipe),
+                    disposed: std::sync::atomic::AtomicBool::new(false),
+                });
+                let child = Arc::new(InlineChild {
+                    rlm_child_id: child_id.clone(),
+                    factory: request.factory.is_some(),
+                    node: Arc::clone(&child_node),
+                    runtime: InlineChildRuntime::Decision(Arc::clone(&decision_child)),
+                    driver: Mutex::new(None),
+                    state: Mutex::new(InlineChildState {
+                        status: "running",
+                        settled: false,
+                        answer_text: None,
+                        error: None,
+                        started_at_ms: crate::util_time::now_ms(),
+                        settled_at_ms: None,
+                        replied_since_task: false,
+                    }),
+                });
+                let mut children = node.children.lock().await;
+                if node.is_disposed() {
+                    drop(children);
+                    anyhow::bail!("Cannot spawn from a disposed inline session");
+                }
+                children.push(Arc::clone(&child));
+                drop(children);
+                drop(spawn_gate);
+                let driver =
+                    tokio::spawn(drive_decision_child(Arc::clone(&child), decision_child, rx));
+                *child.driver.lock().await = Some(driver);
+                return Ok(RlmSpawnHandle {
+                    rlm_child_id: child_id,
+                    name,
+                    session_dir: child_node.session_dir.clone(),
+                    model: selector,
+                });
             }
             // The child's thinking: the requested level, else the parent's
             // effective one; a real-provider child clamps it to what its
@@ -862,6 +1155,7 @@ impl RlmSubagentHost for InlineHost {
                 parent: Some(Arc::downgrade(&node)),
                 children: Mutex::new(Vec::new()),
                 engine: OnceLock::new(),
+                decision_inbox: OnceLock::new(),
                 pending_receipts: std::sync::atomic::AtomicUsize::new(0),
                 late_receipt_error: std::sync::Mutex::new(None),
                 activity: Notify::new(),
@@ -896,10 +1190,12 @@ impl RlmSubagentHost for InlineHost {
                 rlm_child_id: child_id.clone(),
                 factory: request.factory.is_some(),
                 node: Arc::clone(&child_node),
-                engine: Arc::clone(&engine),
-                model: headless.model,
-                api_key: headless.api_key,
-                retry_cancel: Arc::new(PrintRetryCancel::new()),
+                runtime: InlineChildRuntime::Agent {
+                    engine: Arc::clone(&engine),
+                    model: Box::new(headless.model),
+                    api_key: headless.api_key,
+                    retry_cancel: Arc::new(PrintRetryCancel::new()),
+                },
                 driver: Mutex::new(None),
                 state: Mutex::new(InlineChildState {
                     status: "running",
@@ -1296,31 +1592,56 @@ impl AgentMessageController for InlineMessages {
             }
             AgentFamilyRelationship::Sibling => {}
         }
-        let prompt = create_agent_session_message_prompt(&AgentMessagePromptPayload {
-            message: input.message.clone(),
-            sender_name: node.sender_name(),
-            from_relationship: Some(relationship),
-        });
         let id = create_agent_session_message_id();
-        let row = create_agent_session_message_row(&AgentSessionMessageRowPayload {
-            id: &id,
-            prompt: &prompt,
-            message: &input.message,
-            from: &node.endpoint(),
-            from_relationship: Some(relationship),
-            target: Some(&target_node.endpoint()),
-            timestamp: crate::util_time::now_ms(),
-        });
-        let engine = target_node
-            .engine
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| anyhow::anyhow!("the target session is not running"))?;
-        // One delivery path: the steer lane; a streaming target picks
-        // the row up at its next turn boundary, the drive drains it when
-        // idle.
-        let streaming = engine.session.agent().state().await.is_streaming;
-        deliver_row(&target_node, row)?;
+        let streaming = if let Some(decision_inbox) = target_node.decision_inbox.get() {
+            let prev_in_flight = {
+                let _delivery_guard = target_node.delivery_gate.lock().unwrap();
+                if target_node.is_disposed() {
+                    anyhow::bail!("the target session has been disposed");
+                }
+                let prev = decision_inbox
+                    .in_flight
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if decision_inbox.tx.send(input.message.clone()).is_err() {
+                    decision_inbox
+                        .in_flight
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    anyhow::bail!("the target decision child is not running");
+                }
+                prev
+            };
+            target_node.activity.notify_waiters();
+            if let Some(parent) = target_node.parent_node() {
+                parent.activity.notify_waiters();
+            }
+            prev_in_flight > 0
+        } else {
+            let prompt = create_agent_session_message_prompt(&AgentMessagePromptPayload {
+                message: input.message.clone(),
+                sender_name: node.sender_name(),
+                from_relationship: Some(relationship),
+            });
+            let row = create_agent_session_message_row(&AgentSessionMessageRowPayload {
+                id: &id,
+                prompt: &prompt,
+                message: &input.message,
+                from: &node.endpoint(),
+                from_relationship: Some(relationship),
+                target: Some(&target_node.endpoint()),
+                timestamp: crate::util_time::now_ms(),
+            });
+            let engine = target_node
+                .engine
+                .get()
+                .and_then(Weak::upgrade)
+                .ok_or_else(|| anyhow::anyhow!("the target session is not running"))?;
+            // One delivery path: the steer lane; a streaming target picks
+            // the row up at its next turn boundary, the drive drains it when
+            // idle.
+            let streaming = engine.session.agent().state().await.is_streaming;
+            deliver_row(&target_node, row)?;
+            streaming
+        };
         let (delivered_at, queued_at, status) = if streaming {
             (
                 None,
@@ -1785,5 +2106,275 @@ mod tests {
             persisted_root.board_path.is_none(),
             "persisted root must use the durable session-artifacts board walk"
         );
+    }
+
+    #[tokio::test]
+    async fn decision_child_rejects_overrides_and_routes_through_decision_api() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Local mock `/systemone` HTTP server: verifies the request hits the
+        // decision backend directly (no full agent engine spawned).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server_paths = Arc::clone(&captured_paths);
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut expected_len: Option<usize> = None;
+            while let Ok(n) = stream.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                req_bytes.extend_from_slice(&chunk[..n]);
+                if expected_len.is_none() {
+                    if let Some(header_end) = req_bytes
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&req_bytes[..header_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_len = Some(header_end + 4 + content_len);
+                    }
+                }
+                if expected_len.is_some_and(|total| req_bytes.len() >= total) {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&req_bytes);
+            if let Some(first_line) = req.lines().next() {
+                server_paths.lock().unwrap().push(first_line.to_string());
+            }
+            let body = json!({
+                "answers": {
+                    "action": {
+                        "choice": "ship",
+                        "confidence": 0.94
+                    }
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK
+content-type: application/json
+content-length: {}
+connection: close
+
+{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut options = run_options(directory.path());
+        std::fs::create_dir_all(&options.config.agent_dir).unwrap();
+        std::fs::write(
+            options.config.agent_dir.join("models.json"),
+            json!({
+                "providers": {
+                    "mock-sys1": {
+                        "baseUrl": format!("http://{addr}"),
+                        "apiKey": "test-key",
+                        "api": "systemone",
+                        "models": [
+                            { "id": "decide-v1", "input": ["text"] }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        options.config.decision_model = Some("mock-sys1/decide-v1".to_string());
+
+        let manager = pa_core::session::manager::SessionManager::in_memory(directory.path());
+        let script = json!({ "responses": ["parent"] });
+        let node = root_node(&options, &manager, Some(script.clone()));
+        let headless = crate::print_runtime::build_engine(
+            &options,
+            Some(&script),
+            Some(manager),
+            "print",
+            &HeadlessEmbedding::Root {
+                node: Arc::clone(&node),
+            },
+        )
+        .await
+        .unwrap();
+        let engine = Arc::new(headless.engine);
+        adopt_built_engine(&node, &engine, &headless.model).await;
+
+        let host = InlineHost(Arc::clone(&node));
+        // Model and thinking overrides must be rejected for `kind="decision"`.
+        let model_err = host
+            .spawn(RlmSpawnRequest {
+                prompt: "ready".to_string(),
+                name: Some("decider-bad-model".to_string()),
+                model: Some("openai/gpt-4.1".to_string()),
+                thinking: None,
+                cwd: None,
+                kind: RlmSpawnKind::Decision,
+                spawned_by_request_id: None,
+                factory: None,
+            })
+            .await
+            .expect_err("decision child must reject explicit model override");
+        assert!(
+            model_err.to_string().contains("decisionModel"),
+            "{model_err:#}"
+        );
+
+        let thinking_err = host
+            .spawn(RlmSpawnRequest {
+                prompt: "ready".to_string(),
+                name: Some("decider-bad-thinking".to_string()),
+                model: None,
+                thinking: Some("high".to_string()),
+                cwd: None,
+                kind: RlmSpawnKind::Decision,
+                spawned_by_request_id: None,
+                factory: None,
+            })
+            .await
+            .expect_err("decision child must reject explicit thinking override");
+        assert!(
+            thinking_err.to_string().contains("decisionModel"),
+            "{thinking_err:#}"
+        );
+
+        // Spawn the lightweight decision child and wait for its ready settle.
+        let handle = host
+            .spawn(RlmSpawnRequest {
+                prompt: "ready".to_string(),
+                name: Some("decider".to_string()),
+                model: None,
+                thinking: None,
+                cwd: None,
+                kind: RlmSpawnKind::Decision,
+                spawned_by_request_id: None,
+                factory: None,
+            })
+            .await
+            .expect("decision child spawns");
+        assert_eq!(handle.model, "mock-sys1/decide-v1");
+
+        let settled = host
+            .collect(vec![handle.rlm_child_id.clone()], 5_000)
+            .await
+            .unwrap();
+        assert_eq!(settled.len(), 1);
+        assert!(settled[0].settled);
+        assert_eq!(
+            settled[0].answer_preview.as_deref(),
+            Some("Decision child ready.")
+        );
+
+        let child_session_id = {
+            let children = node.children.lock().await;
+            assert!(
+                children[0].node.engine.get().is_none(),
+                "decision child must not construct a full SessionEngine"
+            );
+            children[0].node.session_id.clone()
+        };
+
+        // Send a decision request via the inline agent messaging controller.
+        let controller = InlineMessages(Arc::clone(&node));
+        let request_payload = json!({
+            "seq": 7,
+            "state": { "diff": "clean" },
+            "questions": {
+                "action": {
+                    "type": "choice",
+                    "criteria": {
+                        "ship": "Ship when checks pass",
+                        "hold": "Hold when checks fail"
+                    }
+                }
+            }
+        });
+        let receipt = controller
+            .send_agent_message(AgentMessageSendInput {
+                target: child_session_id,
+                message: request_payload.to_string(),
+                receiver_role: Some(AgentFamilyRelationship::Child),
+                delivery_mode: None,
+            })
+            .await
+            .expect("decision request delivers");
+        assert_eq!(
+            receipt.delivery_status,
+            AgentMessageDeliveryStatus::Delivered
+        );
+
+        // Wait for the decision child to finish serving and reply to parent.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let previews = engine.session.agent().steering_previews();
+            if previews.len() >= 2 {
+                break;
+            }
+            let notified = node.activity.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if engine.session.agent().steering_previews().len() >= 2 {
+                break;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .expect("timed out waiting for decision reply");
+        }
+
+        let queued = engine.session.agent().remove_queued_messages(|_| true);
+        let payloads: Vec<Value> = queued
+            .iter()
+            .filter_map(|row| match row {
+                pa_agent::types::AgentMessage::Custom(custom) => custom
+                    .payload
+                    .get("details")
+                    .and_then(|details| details.get("message"))
+                    .and_then(Value::as_str)
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok()),
+                pa_agent::types::AgentMessage::Standard(_) => None,
+            })
+            .collect();
+        assert!(
+            payloads.iter().any(|p| {
+                p["type"] == "decision_api.decision"
+                    && p["seq"].is_null()
+                    && p["note"] == "Decision child ready."
+            }),
+            "expected ready reply in {payloads:?}"
+        );
+        assert!(
+            payloads.iter().any(|p| {
+                p["type"] == "decision_api.decision"
+                    && p["seq"] == 7
+                    && p["model"] == "mock-sys1/decide-v1"
+                    && p["decision"]["choice"] == "ship"
+                    && p["decision"]["confidence"] == 0.94
+            }),
+            "expected seq=7 decision reply in {payloads:?}"
+        );
+        let paths = captured_paths.lock().unwrap().clone();
+        assert_eq!(paths, vec!["POST /systemone HTTP/1.1".to_string()]);
+
+        dispose_inline_subagents(&node).await;
+        engine.dispose_kernel().await;
+        let _ = server.await;
     }
 }

@@ -109,6 +109,8 @@ async fn faux_engine_with_telemetry(
         steering_mode: None,
         follow_up_mode: None,
         image_model_router: None,
+        decision_model_override: None,
+        tool_confirmation_host: None,
         telemetry,
         cwd: dir.path().to_path_buf(),
         agent_dir,

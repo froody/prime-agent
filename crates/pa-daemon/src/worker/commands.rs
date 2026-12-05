@@ -13,160 +13,166 @@ use crate::session_store::SessionMessagesQuery;
 
 impl Worker {
     pub(crate) async fn dispatch(&self, command_type: &str, payload: &Value) -> DaemonResponse {
-        // Only operations that inspect or change historical branches need hydration.
-        // Cancellation is deliberately excluded: it must reach the live turn immediately.
-        let history_page = command_type == "get_messages"
-            && transcript_page(payload).is_some_and(|page| page.reads_history());
-        if history_page
-            || matches!(
-                command_type,
-                "get_session_tree"
-                    | "get_context_tree"
-                    | "get_user_messages_for_forking"
-                    | "set_session_entry_label"
-                    | "navigate_tree"
-                    | "fork"
-                    | "export_html"
-                    | "export_jsonl"
-            )
-        {
-            if let Err(error) = self.hydrate_history().await {
-                return response_failure(None, command_type, &error.to_string(), None);
-            }
-        }
-        match command_type {
-            "create" => self.handle_create(payload).await,
-            "attach" => self.handle_attach(payload),
-            "detach" => self.handle_detach(payload),
-            "prompt" => self.handle_prompt(payload, false).await,
-            "prompt_and_wait" => self.handle_prompt(payload, true).await,
-            "steer" => self.handle_queue(payload, Lane::Steering),
-            "follow_up" => self.handle_queue(payload, Lane::FollowUp),
-            "abort" => self.handle_abort(payload),
-            "abort_and_send_queued" => self.handle_abort_and_send_queued(),
-            "start_side_question" => {
-                if let Err(response) = self.require_created("start_side_question") {
-                    return response;
+        Box::pin(async move {
+            // Only operations that inspect or change historical branches need hydration.
+            // Cancellation is deliberately excluded: it must reach the live turn immediately.
+            let history_page = command_type == "get_messages"
+                && transcript_page(payload).is_some_and(|page| page.reads_history());
+            if history_page
+                || matches!(
+                    command_type,
+                    "get_session_tree"
+                        | "get_context_tree"
+                        | "get_user_messages_for_forking"
+                        | "set_session_entry_label"
+                        | "navigate_tree"
+                        | "fork"
+                        | "export_html"
+                        | "export_jsonl"
+                )
+            {
+                if let Err(error) = self.hydrate_history().await {
+                    return response_failure(None, command_type, &error.to_string(), None);
                 }
-                self.side_questions.start(payload)
             }
-            "abort_side_question" => {
-                if let Err(response) = self.require_created("abort_side_question") {
-                    return response;
+            match command_type {
+                "create" => self.handle_create(payload).await,
+                "attach" => self.handle_attach(payload),
+                "detach" => self.handle_detach(payload),
+                "prompt" => self.handle_prompt(payload, false).await,
+                "prompt_and_wait" => self.handle_prompt(payload, true).await,
+                "steer" => self.handle_queue(payload, Lane::Steering),
+                "follow_up" => self.handle_queue(payload, Lane::FollowUp),
+                "abort" => self.handle_abort(payload),
+                "abort_and_send_queued" => self.handle_abort_and_send_queued(),
+                "start_side_question" => {
+                    if let Err(response) = self.require_created("start_side_question") {
+                        return response;
+                    }
+                    self.side_questions.start(payload)
                 }
-                self.side_questions.abort(payload)
+                "abort_side_question" => {
+                    if let Err(response) = self.require_created("abort_side_question") {
+                        return response;
+                    }
+                    self.side_questions.abort(payload)
+                }
+                "compact" => self.handle_compaction(payload).await,
+                "abort_compaction" => {
+                    self.compaction.abort();
+                    response_success(None, "abort_compaction", None)
+                }
+                "set_auto_compaction" => self.handle_set_auto_compaction(payload).await,
+                "wait_for_idle" => self.handle_wait_for_idle(payload).await,
+                "wait_for_headless_completion" => {
+                    self.handle_wait_for_headless_completion(payload).await
+                }
+                "get_state" => self.handle_get_state(payload),
+                "get_messages" => self.handle_get_messages(payload),
+                "get_session_messages" => self.handle_get_session_messages(payload).await,
+                "get_session_header" => self.handle_get_session_header(),
+                "get_session_stats" => self.handle_get_session_stats(),
+                "get_model_catalog" => self.handle_get_model_catalog(),
+                "get_queue" => self.handle_get_queue(),
+                "clear_queue" => self.handle_clear_queue(),
+                "abort_and_clear_queue" => self.handle_abort_and_clear_queue(),
+                "get_last_assistant_text" => self.handle_get_last_assistant_text(),
+                "get_connection_state" => self.handle_get_connection_state(),
+                "get_mcp_connections" => self.handle_get_mcp_connections().await,
+                "set_mcp_static_token" => self.handle_set_mcp_static_token(payload).await,
+                "remove_mcp_connection" => self.handle_remove_mcp_connection(payload).await,
+                "get_rlm_children" => self.handle_get_rlm_children().await,
+                "get_semantic_edges" => self.handle_get_semantic_edges().await,
+                "get_context_tree" => self.handle_get_context_tree().await,
+                "get_commands" => self.handle_get_commands().await,
+                "get_resource_snapshot" => self.handle_get_resource_snapshot().await,
+                "get_session_context" => self.handle_get_session_context(),
+                "get_system_prompt" => self.handle_get_system_prompt().await,
+                "get_tool_definition" => self.handle_get_tool_definition(payload).await,
+                "get_rlm_max_depth_status" => self.handle_get_rlm_max_depth_status(),
+                "get_available_models" => self.handle_get_available_models(),
+                "worker_deliver_message" => self.handle_worker_deliver_message(payload),
+                "update_snapshot" => self.handle_update_snapshot(),
+                "kill" => self.handle_kill(payload).await,
+                "shutdown" => self.handle_shutdown(payload).await,
+                "rename" => self.handle_rename("rename", payload),
+                "set_session_name" => self.handle_rename("set_session_name", payload),
+                "mark_anthropic_warning_shown" => self.handle_mark_anthropic_warning_shown(),
+                "resolve_tool_confirmation" => self.handle_resolve_tool_confirmation(payload),
+                "rename_saved_session" => self.handle_rename_saved_session(payload),
+                "delete_saved_session" => self.handle_delete_saved_session(payload).await,
+                "replace_acp_mcp_servers" => self.handle_replace_acp_mcp_servers(payload),
+                "set_model" => self.handle_set_model(payload).await,
+                "set_thinking_level" => self.handle_set_thinking_level(payload).await,
+                "cycle_model" => self.handle_cycle_model(payload).await,
+                "cycle_thinking_level" => self.handle_cycle_thinking_level().await,
+                "set_service_tier" => self.handle_set_service_tier(payload).await,
+                "set_transport" => self.handle_set_transport(payload),
+                "set_steering_mode" => self.handle_set_queue_mode("set_steering_mode", payload),
+                "set_follow_up_mode" => self.handle_set_queue_mode("set_follow_up_mode", payload),
+                "set_auto_retry" => self.handle_set_auto_retry(payload),
+                "abort_retry" => self.handle_abort_retry(),
+                "retire_continuations" => self.handle_retire_continuations().await,
+                "get_session_tree" => self.tree_navigation.get_session_tree(),
+                "get_user_messages_for_forking" => {
+                    self.tree_navigation.get_user_messages_for_forking()
+                }
+                "set_session_entry_label" => self.tree_navigation.set_session_entry_label(payload),
+                "navigate_tree" => self.handle_navigate_tree(payload).await,
+                "fork" => self.handle_fork(payload).await,
+                "abort_branch_summary" => {
+                    self.tree_navigation.abort();
+                    response_success(None, "abort_branch_summary", None)
+                }
+                "export_html" => self.exports.export_html(payload).await,
+                "export_jsonl" => self.exports.export_jsonl(payload).await,
+                "mutate_queued_message" => self.handle_mutate_queued_message(payload),
+                "resume_queue" => self.handle_resume_queue(),
+                "factory_activity" => self.handle_factory_activity(payload).await,
+                "execute_bash" => self.handle_execute_bash(payload),
+                "execute_bash_and_wait" => self.handle_execute_bash_and_wait(payload).await,
+                "abort_bash" => self.handle_abort_bash(),
+                "list_kernel_bash" | "tail_kernel_bash" | "kill_kernel_bash" => {
+                    self.handle_kernel_bash_activity(command_type, payload)
+                        .await
+                }
+                "append_custom_message" => self.handle_append_custom_message(payload),
+                "restore_next_turn" => self.handle_restore_next_turn(payload),
+                "restore_actions" => self.handle_restore_actions(payload),
+                "refine" => self.handle_refine(payload).await,
+                "reload" => self.handle_reload().await,
+                "cancel_rlm_child" => self.handle_cancel_rlm_child(payload).await,
+                "delete_rlm_subagent" => self.handle_delete_rlm_subagent(payload).await,
+                // The engine call blocks on the engine runtime, so it
+                // runs on a blocking thread like every other engine call.
+                "set_rlm_max_depth" => self.handle_set_rlm_max_depth(payload).await,
+                "acquire_session_input_pause" => self.handle_acquire_session_input_pause(payload),
+                "release_session_input_pause" => self.handle_release_session_input_pause(payload),
+                "cancel_prompt_admission" => self.handle_cancel_prompt_admission(payload),
+                "new_session" => self.handle_new_session(payload).await,
+                "switch_session" => self.handle_switch_session(payload).await,
+                "import_jsonl" => self.handle_import_jsonl(payload).await,
+                "agent_messages_status" => self.handle_agent_messages_status(),
+                "agent_messages_pause" => self.handle_agent_messages_pause(),
+                "agent_messages_resume" => self.handle_agent_messages_resume(),
+                "agent_messages_clear" => self.handle_agent_messages_clear(),
+                "cron_list" => self.handle_cron_list(payload),
+                "heartbeats_list" => self.handle_heartbeats_list(),
+                "heartbeat_manage" => self.handle_heartbeat_manage(payload).await,
+                "cron_add" => self.handle_cron_add(payload).await,
+                "cron_cancel" => self.handle_cron_cancel(payload).await,
+                "heartbeat_get" => self.handle_heartbeat_get(payload),
+                "heartbeat_set" => self.handle_heartbeat_set(payload).await,
+                "heartbeat_update" => self.handle_heartbeat_update(payload).await,
+                other => response_failure(
+                    None,
+                    command_type,
+                    &format!("Unknown worker command: {other}"),
+                    None,
+                ),
             }
-            "compact" => self.handle_compaction(payload).await,
-            "abort_compaction" => {
-                self.compaction.abort();
-                response_success(None, "abort_compaction", None)
-            }
-            "set_auto_compaction" => self.handle_set_auto_compaction(payload).await,
-            "wait_for_idle" => self.handle_wait_for_idle(payload).await,
-            "wait_for_headless_completion" => {
-                self.handle_wait_for_headless_completion(payload).await
-            }
-            "get_state" => self.handle_get_state(payload),
-            "get_messages" => self.handle_get_messages(payload),
-            "get_session_messages" => self.handle_get_session_messages(payload).await,
-            "get_session_header" => self.handle_get_session_header(),
-            "get_session_stats" => self.handle_get_session_stats(),
-            "get_model_catalog" => self.handle_get_model_catalog(),
-            "get_queue" => self.handle_get_queue(),
-            "clear_queue" => self.handle_clear_queue(),
-            "abort_and_clear_queue" => self.handle_abort_and_clear_queue(),
-            "get_last_assistant_text" => self.handle_get_last_assistant_text(),
-            "get_connection_state" => self.handle_get_connection_state(),
-            "get_mcp_connections" => self.handle_get_mcp_connections().await,
-            "set_mcp_static_token" => self.handle_set_mcp_static_token(payload).await,
-            "remove_mcp_connection" => self.handle_remove_mcp_connection(payload).await,
-            "get_rlm_children" => self.handle_get_rlm_children().await,
-            "get_semantic_edges" => self.handle_get_semantic_edges().await,
-            "get_context_tree" => self.handle_get_context_tree().await,
-            "get_commands" => self.handle_get_commands().await,
-            "get_resource_snapshot" => self.handle_get_resource_snapshot().await,
-            "get_session_context" => self.handle_get_session_context(),
-            "get_system_prompt" => self.handle_get_system_prompt().await,
-            "get_tool_definition" => self.handle_get_tool_definition(payload).await,
-            "get_rlm_max_depth_status" => self.handle_get_rlm_max_depth_status(),
-            "get_available_models" => self.handle_get_available_models(),
-            "worker_deliver_message" => self.handle_worker_deliver_message(payload),
-            "update_snapshot" => self.handle_update_snapshot(),
-            "kill" => self.handle_kill(payload).await,
-            "shutdown" => self.handle_shutdown(payload).await,
-            "rename" => self.handle_rename("rename", payload),
-            "set_session_name" => self.handle_rename("set_session_name", payload),
-            "mark_anthropic_warning_shown" => self.handle_mark_anthropic_warning_shown(),
-            "rename_saved_session" => self.handle_rename_saved_session(payload),
-            "delete_saved_session" => self.handle_delete_saved_session(payload).await,
-            "replace_acp_mcp_servers" => self.handle_replace_acp_mcp_servers(payload),
-            "set_model" => self.handle_set_model(payload).await,
-            "set_thinking_level" => self.handle_set_thinking_level(payload).await,
-            "cycle_model" => self.handle_cycle_model(payload).await,
-            "cycle_thinking_level" => self.handle_cycle_thinking_level().await,
-            "set_service_tier" => self.handle_set_service_tier(payload).await,
-            "set_transport" => self.handle_set_transport(payload),
-            "set_steering_mode" => self.handle_set_queue_mode("set_steering_mode", payload),
-            "set_follow_up_mode" => self.handle_set_queue_mode("set_follow_up_mode", payload),
-            "set_auto_retry" => self.handle_set_auto_retry(payload),
-            "abort_retry" => self.handle_abort_retry(),
-            "retire_continuations" => self.handle_retire_continuations().await,
-            "get_session_tree" => self.tree_navigation.get_session_tree(),
-            "get_user_messages_for_forking" => self.tree_navigation.get_user_messages_for_forking(),
-            "set_session_entry_label" => self.tree_navigation.set_session_entry_label(payload),
-            "navigate_tree" => self.handle_navigate_tree(payload).await,
-            "fork" => self.handle_fork(payload).await,
-            "abort_branch_summary" => {
-                self.tree_navigation.abort();
-                response_success(None, "abort_branch_summary", None)
-            }
-            "export_html" => self.exports.export_html(payload).await,
-            "export_jsonl" => self.exports.export_jsonl(payload).await,
-            "mutate_queued_message" => self.handle_mutate_queued_message(payload),
-            "resume_queue" => self.handle_resume_queue(),
-            "factory_activity" => self.handle_factory_activity(payload).await,
-            "execute_bash" => self.handle_execute_bash(payload),
-            "execute_bash_and_wait" => self.handle_execute_bash_and_wait(payload).await,
-            "abort_bash" => self.handle_abort_bash(),
-            "list_kernel_bash" | "tail_kernel_bash" | "kill_kernel_bash" => {
-                self.handle_kernel_bash_activity(command_type, payload)
-                    .await
-            }
-            "append_custom_message" => self.handle_append_custom_message(payload),
-            "restore_next_turn" => self.handle_restore_next_turn(payload),
-            "restore_actions" => self.handle_restore_actions(payload),
-            "refine" => self.handle_refine(payload).await,
-            "reload" => self.handle_reload().await,
-            "cancel_rlm_child" => self.handle_cancel_rlm_child(payload).await,
-            "delete_rlm_subagent" => self.handle_delete_rlm_subagent(payload).await,
-            // The engine call blocks on the engine runtime, so it
-            // runs on a blocking thread like every other engine call.
-            "set_rlm_max_depth" => self.handle_set_rlm_max_depth(payload).await,
-            "acquire_session_input_pause" => self.handle_acquire_session_input_pause(payload),
-            "release_session_input_pause" => self.handle_release_session_input_pause(payload),
-            "cancel_prompt_admission" => self.handle_cancel_prompt_admission(payload),
-            "new_session" => self.handle_new_session(payload).await,
-            "switch_session" => self.handle_switch_session(payload).await,
-            "import_jsonl" => self.handle_import_jsonl(payload).await,
-            "agent_messages_status" => self.handle_agent_messages_status(),
-            "agent_messages_pause" => self.handle_agent_messages_pause(),
-            "agent_messages_resume" => self.handle_agent_messages_resume(),
-            "agent_messages_clear" => self.handle_agent_messages_clear(),
-            "cron_list" => self.handle_cron_list(payload),
-            "heartbeats_list" => self.handle_heartbeats_list(),
-            "heartbeat_manage" => self.handle_heartbeat_manage(payload).await,
-            "cron_add" => self.handle_cron_add(payload).await,
-            "cron_cancel" => self.handle_cron_cancel(payload).await,
-            "heartbeat_get" => self.handle_heartbeat_get(payload),
-            "heartbeat_set" => self.handle_heartbeat_set(payload).await,
-            "heartbeat_update" => self.handle_heartbeat_update(payload).await,
-            other => response_failure(
-                None,
-                command_type,
-                &format!("Unknown worker command: {other}"),
-                None,
-            ),
-        }
+        })
+        .await
     }
 
     // DaemonResponse is the wire response struct and is deliberately wide; the
@@ -940,6 +946,59 @@ impl Worker {
         }
         match store.mark_anthropic_warning_shown() {
             Ok(()) => response_success(None, NAME, None),
+            Err(error) => response_failure(None, NAME, &error.to_string(), None),
+        }
+    }
+
+    fn handle_resolve_tool_confirmation(&self, payload: &Value) -> DaemonResponse {
+        const NAME: &str = "resolve_tool_confirmation";
+        if let Err(response) = self.require_created(NAME) {
+            return response;
+        }
+        let Some(request_id) = payload
+            .get("requestId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return response_failure(None, NAME, "requestId is required", None);
+        };
+        let Some(decision_value) = payload.get("decision") else {
+            return response_failure(None, NAME, "decision is required", None);
+        };
+        let decision: pa_types::daemon::ToolConfirmationDecision =
+            match serde_json::from_value(decision_value.clone()) {
+                Ok(decision) => decision,
+                Err(error) => {
+                    return response_failure(
+                        None,
+                        NAME,
+                        &format!("Invalid decision: {error}"),
+                        None,
+                    );
+                }
+            };
+        let Some(host) = self
+            .agent_engine
+            .as_ref()
+            .and_then(|engine| engine.tool_confirmation_host())
+        else {
+            return response_failure(
+                None,
+                NAME,
+                "Interactive tool confirmation is not available for this session",
+                None,
+            );
+        };
+        match host.resolve(request_id, decision) {
+            Ok(()) => response_success(
+                None,
+                NAME,
+                Some(json!({
+                    "requestId": request_id,
+                    "decision": decision,
+                })),
+            ),
             Err(error) => response_failure(None, NAME, &error.to_string(), None),
         }
     }

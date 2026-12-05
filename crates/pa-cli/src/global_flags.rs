@@ -4,11 +4,12 @@
 use std::collections::HashSet;
 
 /// Global flags that consume the next argument as their value.
-pub const GLOBAL_VALUE_FLAGS: [&str; 23] = [
+pub const GLOBAL_VALUE_FLAGS: [&str; 24] = [
     "--mode",
     "--daemon-socket",
     "--provider",
     "--model",
+    "--decision-model",
     "--api-key",
     "--cwd",
     "--system-prompt",

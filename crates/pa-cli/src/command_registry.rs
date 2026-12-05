@@ -381,6 +381,10 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
         options: &[
             ("--provider <name>", "Select a model provider"),
             ("--model <id>", "Select a model"),
+            (
+                "--decision-model <id>",
+                "Select a decision model for this run",
+            ),
             ("--api-key <key>", "Use an API key for this run"),
             (
                 "--thinking <level>",

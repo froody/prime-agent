@@ -104,6 +104,53 @@ impl SessionUi {
         self.dirty = true;
     }
 
+    /// One key press while an interactive tool-confirmation overlay owns the frame.
+    pub(super) async fn handle_tool_confirmation_key(
+        &mut self,
+        key: KeyEvent,
+        view: &mut AgentView,
+    ) -> Result<()> {
+        let Some(id) = key_event_to_id(&key) else {
+            return Ok(());
+        };
+        let action = {
+            let Some(Overlay::ToolConfirmation { panel, .. }) = view.overlay.as_mut() else {
+                return Ok(());
+            };
+            panel.handle_key(view.editor.keybindings(), &id)
+        };
+        let decision = match action {
+            crate::confirm::ConfirmAction::None => {
+                self.dirty = true;
+                return Ok(());
+            }
+            crate::confirm::ConfirmAction::Cancel => {
+                pa_types::daemon::ToolConfirmationDecision::Deny
+            }
+            crate::confirm::ConfirmAction::Select(option) => match option.as_str() {
+                "approve_once" => pa_types::daemon::ToolConfirmationDecision::ApproveOnce,
+                "approve_session" => pa_types::daemon::ToolConfirmationDecision::ApproveSession,
+                _ => pa_types::daemon::ToolConfirmationDecision::Deny,
+            },
+        };
+        if let Some(Overlay::ToolConfirmation { request_id, .. }) = view.overlay.take() {
+            self.daemon_switch(
+                DaemonCommand::ResolveToolConfirmation {
+                    id: None,
+                    active_session_id: self.active_session_id.clone(),
+                    request_id,
+                    decision,
+                    reason: None,
+                    rest: Map::default(),
+                },
+                view,
+            )
+            .await;
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
     /// The import request off the UI loop, then its outcomes: the cancelled note, the typed
     /// error surfaces, and the successful rebuild + status.
     fn run_import(&mut self, input_path: String, cwd_override: Option<String>) {
@@ -277,6 +324,9 @@ impl SessionUi {
             values.theme = settings.theme().unwrap_or_else(|| "prime".to_string());
             // The tier row preselects the saved default instead of the struct default.
             values.default_service_tier = settings.default_service_tier();
+            values.decision_model = settings
+                .decision_model()
+                .or_else(|| self.model_selection.decision_model.clone());
         } else {
             values.show_images = true;
             values.auto_resize_images = true;
@@ -293,11 +343,16 @@ impl SessionUi {
             values.theme = "prime".to_string();
             // No settings seam: the tier row reads "default", never a blank value.
             values.default_service_tier = "default".to_string();
+            values
+                .decision_model
+                .clone_from(&self.model_selection.decision_model);
         }
-        // The cached context only: a fresh resolve belongs to `/reload`,
-        // so opening the menu never awaits a package resolve.
-        let theme_ctx = self.resolved_theme_context();
-        values.available_themes = crate::theme::available_theme_names(&theme_ctx);
+            SettingAction::SetSubagentEffort(effort) => {
+                self.dispatch_set_subagent_effort(effort, view)
+            }
+            SettingAction::SetDecisionModel(model) => {
+                self.dispatch_set_decision_model(model, view)
+            }
         let rows = crate::settings_menu::settings_menu_rows(&values);
         view.overlay = Some(Overlay::Settings(crate::settings_menu::SettingsMenu::new(
             rows,
@@ -718,6 +773,18 @@ impl SessionUi {
                 view.theme = loaded.theme;
                 if let Some(warning) = loaded.warning {
                     self.note_as(&warning, StatusKind::Warning, view);
+                }
+            }
+            "decision-model" => {
+                let next = match value {
+                    "" | "unset" | crate::settings_menu::DECISION_MODEL_UNSET_OPTION => None,
+                    other => Some(other),
+                };
+                self.model_selection.decision_model = next.map(str::to_string);
+                if let Some(settings) = &self.client_settings {
+                    if let Err(error) = settings.set_decision_model(next) {
+                        self.error_row(&format!("{error:#}"), view);
+                    }
                 }
             }
             other => {

@@ -112,6 +112,19 @@ pub fn worker_launch_env(
             "1".to_string(),
         );
     }
+    if let Some(decision_model) = descriptor
+        .create_command
+        .rest
+        .get("decisionModel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        env.insert(
+            crate::worker::WORKER_DECISION_MODEL_ENV.to_string(),
+            decision_model.to_string(),
+        );
+    }
     if let Some(orphan_journal_path) = &descriptor.orphan_process_journal_path {
         env.insert(
             pa_core::kernel::orphan_journal::ORPHAN_PROCESS_JOURNAL_ENV.to_string(),

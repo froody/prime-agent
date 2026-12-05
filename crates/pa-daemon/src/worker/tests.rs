@@ -166,7 +166,7 @@ async fn the_worker_store_reports_each_billed_row_once() {
     };
     store
         .append_model_usage(
-            session_id,
+            session_id.clone(),
             pa_core::session_engine::model_usage::ModelUsage::new(
                 "side_question",
                 "p",
@@ -174,6 +174,18 @@ async fn the_worker_store_reports_each_billed_row_once() {
                 usage(30),
             )
             .unwrap(),
+        )
+        .await
+        .unwrap();
+    store
+        .append_custom_entry(
+            session_id,
+            pa_core::session::billed_row::DECISION_CUSTOM_TYPE.to_string(),
+            json!({
+                "provider": "p",
+                "modelId": "m",
+                "usage": usage(20),
+            }),
         )
         .await
         .unwrap();
@@ -191,7 +203,7 @@ async fn the_worker_store_reports_each_billed_row_once() {
         )
         .unwrap();
     }
-    assert_eq!(*seen.lock().unwrap(), vec![30, 50]);
+    assert_eq!(*seen.lock().unwrap(), vec![30, 20, 50]);
 }
 
 mod abort_boundary_tests;

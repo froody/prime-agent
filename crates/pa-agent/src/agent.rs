@@ -10,9 +10,9 @@ use tokio::sync::watch;
 
 use crate::abort::{AbortController, AbortSignal};
 use crate::agent_loop::{
-    AfterToolCallFn, AgentEventSink, AgentLoopConfig, BeforeToolCallFn, ConvertToLlmFn,
-    GetContinuationMessagesFn, PollMessagesFn, ShouldStopAfterTurnFn, ShouldStopBeforeTurnFn,
-    TransformContextFn,
+    AfterModelCallFn, AfterToolCallFn, AgentEventSink, AgentLoopConfig, BeforeToolCallFn,
+    ConvertToLlmFn, GetContinuationMessagesFn, PollMessagesFn, ShouldStopAfterTurnFn,
+    ShouldStopBeforeTurnFn, TransformContextFn,
 };
 use crate::stream::StreamFn;
 use crate::types::{
@@ -103,6 +103,7 @@ pub struct AgentOptions {
     pub get_api_key: Option<crate::agent_loop::GetApiKeyFn>,
     pub before_tool_call: Option<BeforeToolCallFn>,
     pub after_tool_call: Option<AfterToolCallFn>,
+    pub after_model_call: Option<AfterModelCallFn>,
     pub should_stop_after_turn: Option<ShouldStopAfterTurnFn>,
     pub should_stop_before_turn: Option<ShouldStopBeforeTurnFn>,
     pub get_continuation_messages: Option<GetContinuationMessagesFn>,
@@ -397,6 +398,7 @@ struct AgentInner {
     get_api_key: Option<crate::agent_loop::GetApiKeyFn>,
     before_tool_call: Option<BeforeToolCallFn>,
     after_tool_call: Option<AfterToolCallFn>,
+    after_model_call: Option<AfterModelCallFn>,
     should_stop_after_turn: Option<ShouldStopAfterTurnFn>,
     should_stop_before_turn: Option<ShouldStopBeforeTurnFn>,
     /// The natural-turn-end continuation hook: settable after construction so the session engine
@@ -644,6 +646,7 @@ impl AgentInner {
         config.tool_progress = self.tool_progress;
         config.before_tool_call.clone_from(&self.before_tool_call);
         config.after_tool_call.clone_from(&self.after_tool_call);
+        config.after_model_call.clone_from(&self.after_model_call);
         config
     }
 
@@ -892,6 +895,7 @@ impl Agent {
             get_api_key: options.get_api_key,
             before_tool_call: options.before_tool_call,
             after_tool_call: options.after_tool_call,
+            after_model_call: options.after_model_call,
             should_stop_after_turn: options.should_stop_after_turn,
             should_stop_before_turn: options.should_stop_before_turn,
             get_continuation_messages: Mutex::new(options.get_continuation_messages),

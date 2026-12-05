@@ -274,6 +274,30 @@ pub const FEATURE_NAMES: &[&str] = &[
     "factory",
     "max_context",
     "context_search",
+    "decide",
+    "decision_intervention",
+];
+
+/// Feature subset catalogued on `tui exit`. `tui exit` already reaches the
+/// platform backend's 128-key cap with these 14 features, so engine-only
+/// features (`decide`, `decision_intervention`) are catalogued on
+/// `agent session ended` alone.
+#[cfg(test)]
+const TUI_FEATURE_NAMES: &[&str] = &[
+    "model",
+    "login",
+    "logout",
+    "effort",
+    "goal",
+    "new",
+    "resume",
+    "fork",
+    "clone",
+    "tree",
+    "feedback",
+    "factory",
+    "max_context",
+    "context_search",
 ];
 
 pub const FEATURE_OUTCOMES: &[&str] = &[
@@ -773,6 +797,31 @@ const AGENT_SESSION_ENDED: EventRule = EventRule {
         ("feature_context_search_canceled_count", optional(count())),
         (
             "feature_context_search_unavailable_count",
+            optional(count()),
+        ),
+        ("feature_decide_initiated_count", optional(count())),
+        ("feature_decide_completed_count", optional(count())),
+        ("feature_decide_failed_count", optional(count())),
+        ("feature_decide_canceled_count", optional(count())),
+        ("feature_decide_unavailable_count", optional(count())),
+        (
+            "feature_decision_intervention_initiated_count",
+            optional(count()),
+        ),
+        (
+            "feature_decision_intervention_completed_count",
+            optional(count()),
+        ),
+        (
+            "feature_decision_intervention_failed_count",
+            optional(count()),
+        ),
+        (
+            "feature_decision_intervention_canceled_count",
+            optional(count()),
+        ),
+        (
+            "feature_decision_intervention_unavailable_count",
             optional(count()),
         ),
     ],
@@ -1491,6 +1540,12 @@ mod tests {
             for outcome in FEATURE_OUTCOMES {
                 let key = feature_outcome_key(name, outcome).unwrap();
                 assert!(ended.properties.iter().any(|(known, _)| *known == key));
+            }
+        }
+        for name in TUI_FEATURE_NAMES {
+            assert!(FEATURE_NAMES.contains(name));
+            for outcome in FEATURE_OUTCOMES {
+                let key = feature_outcome_key(name, outcome).unwrap();
                 assert!(exit.properties.iter().any(|(known, _)| *known == key));
             }
         }

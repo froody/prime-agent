@@ -1,0 +1,1 @@
+- Add `--decision-model` CLI flag, `/settings` Decision model selector, `rlm.decide` structured decision calls (`systemone`, `decisions-api`, and LLM fallback), print-mode `kind="decision"` children, and opt-in decision-powered runtime interventions (`toolRiskGate`, `injectionGuard`, `steeringCritic`, `modelRouter`).

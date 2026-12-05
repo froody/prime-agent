@@ -101,6 +101,9 @@ impl SupervisorChildSessionsInner {
         if kind == RlmSpawnKind::Decision {
             config["decisionChild"] = json!(true);
         }
+        if let Some(decision_model) = self.decision_model_override() {
+            config["decisionModel"] = json!(decision_model);
+        }
         if let Some((provider, id)) = model.split_once('/') {
             config["provider"] = json!(provider);
             config["model"] = json!(id);

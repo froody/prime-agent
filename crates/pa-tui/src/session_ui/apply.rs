@@ -239,6 +239,80 @@ impl SessionUi {
         }
     }
 
+    /// Handle interactive tool-confirmation session events; returns `true` when consumed.
+    fn apply_tool_confirmation_event(&mut self, event: &Value, view: &mut AgentView) -> bool {
+        match event.get("type").and_then(Value::as_str) {
+            Some(pa_types::daemon::TOOL_CONFIRMATION_REQUEST_EVENT_TYPE) => {
+                if let Ok(request) = serde_json::from_value::<
+                    pa_types::daemon::ToolConfirmationRequestEvent,
+                >(event.clone())
+                {
+                    let title = format!("Confirm tool: {}", request.tool_name);
+                    let mut body_lines = Vec::new();
+                    if !request.summary.trim().is_empty() {
+                        body_lines.push(request.summary.trim().to_string());
+                    }
+                    if !request.risk_reason.trim().is_empty() {
+                        body_lines.push(format!(
+                            "Risk: {} (confidence {:.0}%)",
+                            request.risk_reason.trim(),
+                            request.confidence * 100.0
+                        ));
+                    }
+                    let raw_options: Vec<&str> = if request.options.is_empty() {
+                        vec!["approve_once", "approve_session", "deny"]
+                    } else {
+                        request.options.iter().map(String::as_str).collect()
+                    };
+                    let options = raw_options
+                        .into_iter()
+                        .map(|opt| {
+                            let label = match opt {
+                                "approve_once" => "Approve once",
+                                "approve_session" => "Approve for session",
+                                "deny" => "Deny",
+                                other => other,
+                            };
+                            crate::confirm::ConfirmOption::new(opt, label)
+                        })
+                        .collect();
+                    let panel = crate::confirm::ConfirmPanel::with_options(
+                        &title,
+                        &body_lines.join(
+                            "
+",
+                        ),
+                        options,
+                    );
+                    view.overlay = Some(crate::view::Overlay::ToolConfirmation {
+                        request_id: request.request_id,
+                        panel,
+                    });
+                    self.dirty = true;
+                }
+                true
+            }
+            Some(pa_types::daemon::TOOL_CONFIRMATION_RESOLVED_EVENT_TYPE) => {
+                if let Ok(resolved) = serde_json::from_value::<
+                    pa_types::daemon::ToolConfirmationResolvedEvent,
+                >(event.clone())
+                {
+                    let matches_active = matches!(
+                        &view.overlay,
+                        Some(crate::view::Overlay::ToolConfirmation { request_id, .. })
+                            if *request_id == resolved.request_id
+                    );
+                    if matches_active {
+                        view.overlay = None;
+                        self.dirty = true;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn apply_client_event(&mut self, event: DaemonClientEvent, view: &mut AgentView) {
         match event {
             DaemonClientEvent::SessionEvent {
@@ -254,6 +328,9 @@ impl SessionUi {
                 // reports. Monotonic max: a replayed event never lowers it.
                 if meta_sequence > self.last_event_sequence {
                     self.last_event_sequence = meta_sequence;
+                }
+                if self.apply_tool_confirmation_event(&event, view) {
+                    return;
                 }
                 if let Some(update) = event_to_update(&event) {
                     self.apply_update(update, view);
@@ -276,6 +353,9 @@ impl SessionUi {
                     self.outcome_after_compaction = None;
                     view.retry = None;
                     view.compaction = None;
+                    view.close_overlay_if(|overlay| {
+                        matches!(overlay, crate::view::Overlay::ToolConfirmation { .. })
+                    });
                     // The closed session cannot run again: its remembered
                     // settle owes the dead surface nothing.
                     self.settled = None;

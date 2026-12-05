@@ -207,6 +207,22 @@ fn create_config_omits_thinking_when_no_flag_was_given() {
 }
 
 #[test]
+fn create_config_carries_the_requested_decision_model() {
+    let config = options(ModelSelection {
+        decision_model: Some("systemone/decide-v1".into()),
+        ..Default::default()
+    })
+    .create_config();
+    assert_eq!(config["decisionModel"], "systemone/decide-v1");
+}
+
+#[test]
+fn create_config_omits_decision_model_when_unset() {
+    let config = options(ModelSelection::default()).create_config();
+    assert!(config.get("decisionModel").is_none());
+}
+
+#[test]
 fn create_config_binds_a_new_child_to_its_parent() {
     let mut opts = options(ModelSelection::default());
     opts.session = SessionSelection::NewChild {

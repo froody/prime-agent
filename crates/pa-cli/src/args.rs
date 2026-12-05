@@ -161,6 +161,7 @@ impl AutonomousConfig {
 pub struct Args {
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub decision_model: Option<String>,
     pub api_key: Option<String>,
     pub cwd: Option<String>,
     pub system_prompt: Option<String>,
@@ -332,6 +333,7 @@ pub fn parse_args(args: &[String]) -> Args {
             },
             "--provider" => result.provider = Some(require_value!(arg)),
             "--model" => result.model = Some(require_value!(arg)),
+            "--decision-model" => result.decision_model = Some(require_value!(arg)),
             "--api-key" => result.api_key = Some(require_value!(arg)),
             "--cwd" => result.cwd = Some(require_value!(arg)),
             "--system-prompt" => result.system_prompt = Some(require_value!(arg)),
@@ -696,5 +698,20 @@ mod tests {
         // The u64 flags accept the same value.
         let parsed = parse(&["--autonomous-timeout-ms", "4294967296"]);
         assert_eq!(parsed.autonomous_timeout_ms, Some(4_294_967_296));
+    }
+
+    #[test]
+    fn decision_model_flag_parses_value_and_requires_argument() {
+        let parsed = parse(&["--decision-model", "systemone/decide-v1", "hello"]);
+        assert_eq!(
+            parsed.decision_model.as_deref(),
+            Some("systemone/decide-v1")
+        );
+        assert_eq!(parsed.messages, vec!["hello"]);
+        assert!(parsed.diagnostics.is_empty());
+
+        let missing = parse(&["--decision-model"]);
+        assert_eq!(missing.decision_model, None);
+        assert!(last_error(&missing).contains("--decision-model"));
     }
 }

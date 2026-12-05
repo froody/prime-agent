@@ -7,8 +7,8 @@ use serde_json::{json, Map, Value};
 use crate::models::clamp_thinking_level;
 use crate::providers::transform_messages::transform_messages_with_normalizer;
 use crate::types::{
-    AssistantContent, CacheRetention, Context, Message, Model, ModelThinkingLevel, Tool,
-    UserMessageContent,
+    AssistantContent, CacheRetention, Context, Message, Model, ModelThinkingLevel,
+    SimpleToolChoice, Tool, UserMessageContent,
 };
 use crate::utils_inner::sanitize_unicode::sanitize_surrogates;
 
@@ -399,7 +399,7 @@ pub fn convert_tool_config(
         Some(BedrockToolChoice::Auto) => Some(json!({ "auto": {} })),
         Some(BedrockToolChoice::Any) => Some(json!({ "any": {} })),
         Some(BedrockToolChoice::Tool { name }) => Some(json!({ "tool": { "name": name } })),
-        _ => None,
+        Some(BedrockToolChoice::None) | None => None,
     };
 
     let mut config = Map::new();
@@ -411,13 +411,23 @@ pub fn convert_tool_config(
 }
 
 /// Tool selection.
-#[allow(dead_code)] // full TS option surface; variants set by callers
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BedrockToolChoice {
     Auto,
     Any,
     None,
     Tool { name: String },
+}
+
+impl From<&SimpleToolChoice> for BedrockToolChoice {
+    fn from(choice: &SimpleToolChoice) -> Self {
+        match choice {
+            SimpleToolChoice::Auto => BedrockToolChoice::Auto,
+            SimpleToolChoice::None => BedrockToolChoice::None,
+            SimpleToolChoice::Required => BedrockToolChoice::Any,
+            SimpleToolChoice::Tool { name } => BedrockToolChoice::Tool { name: name.clone() },
+        }
+    }
 }
 
 pub fn map_thinking_level_to_effort(model: &Model, level: ModelThinkingLevel) -> &'static str {
@@ -649,6 +659,38 @@ mod convert_messages_tests {
                     ],
                 }),
             ]
+        );
+    }
+
+    #[test]
+    fn simple_tool_choice_serializes_bedrock_tool_config() {
+        let tools = [crate::types::Tool {
+            name: "submit_decision".into(),
+            description: "Submit decision".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        }];
+        let options =
+            crate::providers::bedrock::BedrockOptions::from_base(crate::types::StreamOptions {
+                tool_choice: Some(crate::types::SimpleToolChoice::Tool {
+                    name: "submit_decision".into(),
+                }),
+                ..Default::default()
+            });
+        let config = super::convert_tool_config(Some(&tools), options.tool_choice.as_ref())
+            .expect("tool config");
+        assert_eq!(
+            config.get("toolChoice"),
+            Some(&json!({ "tool": { "name": "submit_decision" } }))
+        );
+
+        let disabled =
+            crate::providers::bedrock::BedrockOptions::from_base(crate::types::StreamOptions {
+                tool_choice: Some(crate::types::SimpleToolChoice::None),
+                ..Default::default()
+            });
+        assert_eq!(
+            super::convert_tool_config(Some(&tools), disabled.tool_choice.as_ref()),
+            None
         );
     }
 }

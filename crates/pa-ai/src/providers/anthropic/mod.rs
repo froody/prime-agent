@@ -14,7 +14,7 @@ use crate::providers::simple_options::{adjust_max_tokens_for_thinking, build_bas
 use crate::registry::Provider;
 use crate::types::{
     AssistantMessage, CacheRetention, Context, Model, ModelExt, ModelThinkingLevel,
-    SimpleStreamOptions, StopReason, StreamOptions, Tool, Usage,
+    SimpleStreamOptions, SimpleToolChoice, StopReason, StreamOptions, Tool, Usage,
 };
 use crate::utils_inner::diagnostics::now_ms;
 
@@ -124,12 +124,22 @@ impl AnthropicThinkingDisplay {
 
 /// Tool selection passed to the API.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // full TS option surface; variants set by callers
 pub enum AnthropicToolChoice {
     Auto,
     Any,
     None,
     Tool { name: String },
+}
+
+impl From<&SimpleToolChoice> for AnthropicToolChoice {
+    fn from(choice: &SimpleToolChoice) -> Self {
+        match choice {
+            SimpleToolChoice::Auto => AnthropicToolChoice::Auto,
+            SimpleToolChoice::None => AnthropicToolChoice::None,
+            SimpleToolChoice::Required => AnthropicToolChoice::Any,
+            SimpleToolChoice::Tool { name } => AnthropicToolChoice::Tool { name: name.clone() },
+        }
+    }
 }
 
 impl AnthropicToolChoice {
@@ -570,6 +580,7 @@ pub fn stream_simple_anthropic(
 
 impl AnthropicOptions {
     pub fn from_base(base: StreamOptions) -> Self {
+        let tool_choice = base.tool_choice.as_ref().map(AnthropicToolChoice::from);
         Self {
             base,
             thinking_enabled: None,
@@ -577,7 +588,7 @@ impl AnthropicOptions {
             effort: None,
             thinking_display: None,
             interleaved_thinking: None,
-            tool_choice: None,
+            tool_choice,
         }
     }
 }

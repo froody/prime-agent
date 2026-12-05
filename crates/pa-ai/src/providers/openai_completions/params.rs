@@ -739,4 +739,42 @@ mod tests {
             ])
         );
     }
+
+    #[test]
+    fn simple_tool_choice_serializes_forced_function() {
+        let model = serde_json::from_value::<Model>(json!({
+            "id": "gpt-4o-mini", "name": "GPT-4o mini",
+            "api": "openai-completions", "provider": "openai",
+            "baseUrl": "https://api.openai.com/v1", "reasoning": false,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 128_000, "maxTokens": 16_384
+        }))
+        .unwrap();
+        let simple = crate::types::SimpleStreamOptions {
+            base: StreamOptions {
+                tool_choice: Some(crate::types::SimpleToolChoice::Tool {
+                    name: "submit_decision".into(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let base =
+            crate::providers::simple_options::build_base_options(&model, Some(&simple), None);
+        let options = OpenAICompletionsOptions::from_base(base);
+        let compat = crate::providers::openai_completions::get_compat(&model);
+        let params = build_params(
+            &model,
+            &Context::default(),
+            Some(&options),
+            &compat,
+            crate::types::CacheRetention::None,
+            None,
+        );
+        assert_eq!(
+            params.get("tool_choice"),
+            Some(&json!({ "type": "function", "function": { "name": "submit_decision" } }))
+        );
+    }
 }

@@ -183,6 +183,8 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         cron_store: None,
         queued_steering_probe: None,
         should_stop_after_turn: None,
+        decision_model_override: None,
+        tool_confirmation_host: None,
         image_model_router: None,
         steering_mode: None,
         follow_up_mode: None,

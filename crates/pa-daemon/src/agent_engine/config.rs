@@ -101,6 +101,9 @@ pub(crate) struct CreateSessionResources {
     /// The creating client's mode (`interactive`, `acp`, ...) for the
     /// session's telemetry; absent reports `unknown` (TS parity).
     pub(crate) execution_mode: Option<String>,
+    /// Optional session-level `--decision-model` override taking precedence
+    /// over `settings.json` `decisionModel`.
+    pub(crate) decision_model: Option<String>,
 }
 
 #[cfg(test)]
@@ -113,11 +116,20 @@ mod tests {
     /// (reported as `unknown`, TS parity).
     #[test]
     fn create_resources_read_the_execution_mode() {
-        let payload = serde_json::json!({ "cwd": "/tmp", "executionMode": "interactive" });
+        let payload = serde_json::json!({
+            "cwd": "/tmp",
+            "executionMode": "interactive",
+            "decisionModel": "openai/gpt-4.1-mini",
+        });
         let resources = CreateSessionResources::deserialize(&payload).unwrap();
         assert_eq!(resources.execution_mode.as_deref(), Some("interactive"));
+        assert_eq!(
+            resources.decision_model.as_deref(),
+            Some("openai/gpt-4.1-mini")
+        );
         let resources =
             CreateSessionResources::deserialize(&serde_json::json!({ "cwd": "/tmp" })).unwrap();
         assert_eq!(resources.execution_mode, None);
+        assert_eq!(resources.decision_model, None);
     }
 }

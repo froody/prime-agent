@@ -60,6 +60,9 @@ pub const WORKER_SCRIPT_ENV: &str = "PRIME_AGENT_INTERNAL_DAEMON_WORKER_SCRIPT";
 /// The Decision API child flag (`rlm.spawn kind="decision"`): the worker
 /// builds the decision engine instead of the agent engine.
 pub const WORKER_DECISION_CHILD_ENV: &str = "PRIME_AGENT_INTERNAL_DAEMON_WORKER_DECISION_CHILD";
+/// Session-level `--decision-model` override carried into the worker launch env
+/// so decision-child workers resolve the same override as regular sessions.
+pub const WORKER_DECISION_MODEL_ENV: &str = "PRIME_AGENT_INTERNAL_DAEMON_WORKER_DECISION_MODEL";
 /// Worker socket path (supervisor passes it explicitly).
 pub const WORKER_SOCKET_ENV: &str = "PRIME_AGENT_INTERNAL_DAEMON_WORKER_SOCKET";
 /// Telemetry opt-out (supervisor passes the create's `telemetryDisabled`, TS parity).
@@ -89,6 +92,7 @@ const INHERITED_WORKER_ENV: &[&str] = &[
     WORKER_RECOVERY_JOURNAL_ENV,
     WORKER_SCRIPT_ENV,
     WORKER_DECISION_CHILD_ENV,
+    WORKER_DECISION_MODEL_ENV,
     WORKER_TELEMETRY_DISABLED_ENV,
     crate::lease::SESSION_LEASE_OWNER_ID_ENV,
     pa_core::kernel::orphan_journal::ORPHAN_PROCESS_JOURNAL_ENV,

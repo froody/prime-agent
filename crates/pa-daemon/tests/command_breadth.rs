@@ -426,6 +426,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         "search_session_content",
         r#"{"type": "search_session_content", "query": "backoff"}"#,
     ),
+    (
+        "resolve_tool_confirmation",
+        r#"{"type": "resolve_tool_confirmation", "activeSessionId": "sess", "requestId": "req-1", "decision": "approve_once"}"#,
+    ),
 ];
 
 #[test]

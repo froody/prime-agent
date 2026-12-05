@@ -12,14 +12,15 @@ use crate::event_stream::{
 use crate::models::clamp_thinking_level;
 use crate::providers::google_shared::{
     budget_effort, convert_messages, convert_tools, get_disabled_thinking_config,
-    get_google_thinking_budget, get_thinking_level, uses_thinking_levels, API_GOOGLE_GENERATIVE_AI,
+    get_google_thinking_budget, get_thinking_level, map_tool_choice, uses_thinking_levels,
+    API_GOOGLE_GENERATIVE_AI,
 };
 use crate::providers::google_stream::GoogleStreamState;
 use crate::providers::simple_options::build_base_options;
 use crate::registry::Provider;
 use crate::types::{
     done_reason, error_reason, AssistantMessage, Context, Model, ModelThinkingLevel,
-    SimpleStreamOptions, StopReason, StreamOptions, Usage,
+    SimpleStreamOptions, SimpleToolChoice, StopReason, StreamOptions, Usage,
 };
 use crate::utils_inner::diagnostics::now_ms;
 use crate::utils_inner::http::{send, HttpResponse, RequestOptions};
@@ -41,20 +42,36 @@ pub struct GoogleThinking {
 }
 
 /// Tool selection passed to the API.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // full TS option surface; variants set by callers
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GoogleToolChoice {
     Auto,
     None,
     Any,
+    Tool { name: String },
 }
 
 impl GoogleToolChoice {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            GoogleToolChoice::Auto => "auto",
-            GoogleToolChoice::None => "none",
-            GoogleToolChoice::Any => "any",
+    pub(crate) fn to_tool_config(&self) -> Value {
+        let function_calling_config = match self {
+            GoogleToolChoice::Auto => json!({ "mode": map_tool_choice("auto") }),
+            GoogleToolChoice::None => json!({ "mode": map_tool_choice("none") }),
+            GoogleToolChoice::Any => json!({ "mode": map_tool_choice("any") }),
+            GoogleToolChoice::Tool { name } => json!({
+                "mode": map_tool_choice("any"),
+                "allowedFunctionNames": [name],
+            }),
+        };
+        json!({ "functionCallingConfig": function_calling_config })
+    }
+}
+
+impl From<&SimpleToolChoice> for GoogleToolChoice {
+    fn from(choice: &SimpleToolChoice) -> Self {
+        match choice {
+            SimpleToolChoice::Auto => GoogleToolChoice::Auto,
+            SimpleToolChoice::None => GoogleToolChoice::None,
+            SimpleToolChoice::Required => GoogleToolChoice::Any,
+            SimpleToolChoice::Tool { name } => GoogleToolChoice::Tool { name: name.clone() },
         }
     }
 }
@@ -69,9 +86,10 @@ pub struct GoogleOptions {
 
 impl GoogleOptions {
     pub fn from_base(base: StreamOptions) -> Self {
+        let tool_choice = base.tool_choice.as_ref().map(GoogleToolChoice::from);
         Self {
             base,
-            tool_choice: None,
+            tool_choice,
             thinking: None,
         }
     }
@@ -179,22 +197,9 @@ fn build_params(model: &Model, context: &Context, options: &GoogleOptions) -> Va
             if let Some(converted) = convert_tools(tools, false) {
                 body.insert("tools".into(), json!(converted));
             }
-        }
-    }
-    if context
-        .tools
-        .as_ref()
-        .is_some_and(|tools| !tools.is_empty())
-    {
-        if let Some(tool_choice) = options.tool_choice {
-            body.insert(
-                "toolConfig".into(),
-                json!({
-                    "functionCallingConfig": {
-                        "mode": crate::providers::google_shared::map_tool_choice(tool_choice.as_str()),
-                    },
-                }),
-            );
+            if let Some(tool_choice) = &options.tool_choice {
+                body.insert("toolConfig".into(), tool_choice.to_tool_config());
+            }
         }
     }
 
@@ -382,11 +387,8 @@ pub fn stream_simple_google(
         Some(api_key) => build_base_options(model, options, Some(&api_key)),
         None => build_base_options(model, options, None),
     };
-    let stream_options = GoogleOptions {
-        base,
-        tool_choice: None,
-        thinking: Some(resolve_simple_thinking(model, options)),
-    };
+    let mut stream_options = GoogleOptions::from_base(base);
+    stream_options.thinking = Some(resolve_simple_thinking(model, options));
     stream_google(model, context, Some(&stream_options))
 }
 
@@ -812,6 +814,44 @@ mod tests {
         assert_eq!(
             crate::env_api_keys::get_api_key_env_vars("google"),
             Some(vec!["GEMINI_API_KEY", "GEMINI_ACCESS_TOKEN"])
+        );
+    }
+
+    #[test]
+    fn simple_tool_choice_serializes_allowed_function_names() {
+        let model = level_mapped_model("gemini-2.5-flash");
+        let simple = SimpleStreamOptions {
+            base: StreamOptions {
+                tool_choice: Some(SimpleToolChoice::Tool {
+                    name: "submit_decision".into(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let options = GoogleOptions::from_base(build_base_options(&model, Some(&simple), None));
+
+        // Omitted when no tools are provided.
+        let without_tools = build_params(&model, &Context::default(), &options);
+        assert_eq!(without_tools.get("toolConfig"), None);
+
+        let context = Context {
+            tools: Some(vec![crate::types::Tool {
+                name: "submit_decision".into(),
+                description: "Submit decision".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            }]),
+            ..Default::default()
+        };
+        let with_tools = build_params(&model, &context, &options);
+        assert_eq!(
+            with_tools.get("toolConfig"),
+            Some(&json!({
+                "functionCallingConfig": {
+                    "mode": "ANY",
+                    "allowedFunctionNames": ["submit_decision"],
+                }
+            }))
         );
     }
 }

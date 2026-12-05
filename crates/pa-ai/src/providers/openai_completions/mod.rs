@@ -13,7 +13,8 @@ use crate::providers::simple_options::build_base_options;
 use crate::registry::Provider;
 use crate::types::{
     AssistantContent, AssistantMessage, CacheRetention, Context, Model, ModelExt,
-    ModelThinkingLevel, SimpleStreamOptions, StopReason, StreamOptions, Usage, UsageCost,
+    ModelThinkingLevel, SimpleStreamOptions, SimpleToolChoice, StopReason, StreamOptions, Usage,
+    UsageCost,
 };
 
 mod convert;
@@ -32,12 +33,22 @@ pub(crate) const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning"
 
 /// Tool selection passed to the API.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // full TS option surface; variants set by callers
 pub enum ToolChoice {
     Auto,
     None,
     Required,
     Function { name: String },
+}
+
+impl From<&SimpleToolChoice> for ToolChoice {
+    fn from(choice: &SimpleToolChoice) -> Self {
+        match choice {
+            SimpleToolChoice::Auto => ToolChoice::Auto,
+            SimpleToolChoice::None => ToolChoice::None,
+            SimpleToolChoice::Required => ToolChoice::Required,
+            SimpleToolChoice::Tool { name } => ToolChoice::Function { name: name.clone() },
+        }
+    }
 }
 
 impl ToolChoice {
@@ -66,9 +77,10 @@ pub struct OpenAICompletionsOptions {
 
 impl OpenAICompletionsOptions {
     pub fn from_base(base: StreamOptions) -> Self {
+        let tool_choice = base.tool_choice.as_ref().map(ToolChoice::from);
         Self {
             base,
-            tool_choice: None,
+            tool_choice,
             reasoning_effort: None,
             reasoning_enabled: None,
         }
@@ -398,15 +410,12 @@ pub fn stream_simple_openai_completions(
         requested_reasoning.map(|reasoning| clamp_thinking_level(model, reasoning));
     let reasoning_effort = clamped_reasoning.filter(|level| *level != ModelThinkingLevel::Off);
 
-    let stream_options = OpenAICompletionsOptions {
-        base,
-        tool_choice: None,
-        reasoning_effort,
-        reasoning_enabled: if reasoning_specified {
-            Some(clamped_reasoning != Some(ModelThinkingLevel::Off))
-        } else {
-            None
-        },
+    let mut stream_options = OpenAICompletionsOptions::from_base(base);
+    stream_options.reasoning_effort = reasoning_effort;
+    stream_options.reasoning_enabled = if reasoning_specified {
+        Some(clamped_reasoning != Some(ModelThinkingLevel::Off))
+    } else {
+        None
     };
     stream_openai_completions(model, context, Some(&stream_options))
 }

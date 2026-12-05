@@ -259,6 +259,9 @@ pub(crate) fn headless_daemon_create(
     if let Some(model) = &config.model {
         create_config["model"] = serde_json::json!(model);
     }
+    if let Some(decision_model) = &config.decision_model {
+        create_config["decisionModel"] = serde_json::json!(decision_model);
+    }
     // ACP and A2A keep `--api-key` off their resident creates, whose config
     // is persisted; the run-scoped print session carries it like the
     // interactive create.
@@ -889,9 +892,15 @@ pub(crate) async fn build_headless_engine_with(
         })));
     let agent_model: AgentModel = json_round_trip(&model).ok_or("model conversion failed")?;
 
+    // Populated once `create_session` constructs the engine's `StickyModelRouter`.
+    let sticky_router_slot: std::sync::Arc<
+        std::sync::OnceLock<
+            std::sync::Arc<pa_core::session_engine::interventions::model_router::StickyModelRouter>,
+        >,
+    > = std::sync::Arc::new(std::sync::OnceLock::new());
     // Children serve their own provider target (the route-authoritative
     // stream would serve the parent's model, and children have no
-    // image-model routing).
+    // image-model or sticky-model routing).
     let (stream_fn, image_model_router) = if matches!(embedding, HeadlessEmbedding::Child(_)) {
         (
             switchable_stream_fn(std::sync::Arc::clone(&provider_target)),
@@ -905,8 +914,7 @@ pub(crate) async fn build_headless_engine_with(
             std::sync::Arc::clone(&provider_target),
             std::sync::Arc::clone(&armed_target),
         );
-        // TS settings.imageModel routing: image-attaching batches on a session model
-        // without image input route to the configured image model or refuse.
+        // TS settings.imageModel routing plus opt-in StickyModelRouter overrides.
         (
             stream_fn,
             Some(headless_image_model_router(
@@ -915,6 +923,7 @@ pub(crate) async fn build_headless_engine_with(
                 config.cwd.clone(),
                 config.agent_dir.clone(),
                 model.clone(),
+                std::sync::Arc::clone(&sticky_router_slot),
             )),
         )
     };
@@ -1070,10 +1079,13 @@ pub(crate) async fn build_headless_engine_with(
             queued_steering_probe: None,
             should_stop_after_turn: None,
             image_model_router,
+            decision_model_override: config.decision_model.clone(),
+            tool_confirmation_host: None,
         },
     )
     .await
     .map_err(|error| format!("{error:#}"))?;
+    let _ = sticky_router_slot.set(engine.sticky_model_router());
     Ok(HeadlessEngine {
         engine,
         model,
@@ -1141,6 +1153,11 @@ fn headless_image_model_router(
     cwd: std::path::PathBuf,
     agent_dir: std::path::PathBuf,
     session_model: pa_types::ai::Model,
+    sticky_router: std::sync::Arc<
+        std::sync::OnceLock<
+            std::sync::Arc<pa_core::session_engine::interventions::model_router::StickyModelRouter>,
+        >,
+    >,
 ) -> pa_core::session_engine::image_model_routing::ImageModelRouter {
     // The pre-route session target, captured at the FIRST arm (not at build):
     // the restore must return the SWITCHED-TO target, never the build-time one.
@@ -1155,7 +1172,8 @@ fn headless_image_model_router(
         move |carries_images: bool,
               thinking_level: pa_types::ai::ModelThinkingLevel|
               -> Result<Option<pa_core::models::ResolvedImageModel>, String> {
-            if !carries_images {
+            let sticky_selected = sticky_router.get().and_then(|router| router.pinned_model());
+            if !carries_images && sticky_selected.is_none() {
                 return Ok(None);
             }
             // The routing decision needs the SESSION model: during an armed episode
@@ -1179,39 +1197,90 @@ fn headless_image_model_router(
                 })
                 .unwrap_or_else(|| session_model.clone());
             let settings = pa_core::settings::SettingsManager::create(&cwd, &decide_agent_dir);
-            let image_model_reference = settings.get_image_model();
-            let block_images = settings.get_block_images();
             let auth = pa_core::auth::AuthStorage::create(&decide_agent_dir);
             let mut registry =
                 pa_core::models::ModelRegistry::create(auth, decide_agent_dir.join("models.json"));
-            let available: Vec<pa_types::ai::Model> =
-                registry.get_available().into_iter().cloned().collect();
-            // Route acceptance uses the same resolved-auth result the arm path
-            // installs: a provider can be signed in while its key resolution still fails.
-            let resolvable_auth: std::collections::HashSet<(String, String)> = available
-                .iter()
-                .filter(|model| {
-                    registry
-                        .get_api_key_and_headers(model, model.headers.as_ref())
-                        .ok
-                })
-                .map(|model| (model.provider.clone(), model.id.clone()))
-                .collect();
-            pa_core::models::resolve_image_model_override(
-                &pa_core::models::ImageModelRoutingInputs {
-                    session_model: &session_model,
-                    thinking_level,
-                    service_tier: None,
-                    image_model_reference: image_model_reference.as_deref(),
-                    available_models: &available,
-                    // Keyed (provider, id): one provider's authenticated row must not vouch for
-                    // another provider's same-id model.
-                    has_configured_auth: &|model| {
-                        resolvable_auth.contains(&(model.provider.clone(), model.id.clone()))
+            if carries_images {
+                let image_model_reference = settings.get_image_model();
+                let block_images = settings.get_block_images();
+                let available: Vec<pa_types::ai::Model> =
+                    registry.get_available().into_iter().cloned().collect();
+                // Route acceptance uses the same resolved-auth result the arm path
+                // installs: a provider can be signed in while its key resolution still fails.
+                let resolvable_auth: std::collections::HashSet<(String, String)> = available
+                    .iter()
+                    .filter(|model| {
+                        registry
+                            .get_api_key_and_headers(model, model.headers.as_ref())
+                            .ok
+                    })
+                    .map(|model| (model.provider.clone(), model.id.clone()))
+                    .collect();
+                if let Some(image_route) = pa_core::models::resolve_image_model_override(
+                    &pa_core::models::ImageModelRoutingInputs {
+                        session_model: &session_model,
+                        thinking_level,
+                        service_tier: None,
+                        image_model_reference: image_model_reference.as_deref(),
+                        available_models: &available,
+                        // Keyed (provider, id): one provider's authenticated row must not vouch for
+                        // another provider's same-id model.
+                        has_configured_auth: &|model| {
+                            resolvable_auth.contains(&(model.provider.clone(), model.id.clone()))
+                        },
+                        block_images,
                     },
-                    block_images,
-                },
+                )? {
+                    return Ok(Some(image_route));
+                }
+            }
+            let Some(selected_ref) = sticky_selected else {
+                return Ok(None);
+            };
+            if settings
+                .errors()
+                .iter()
+                .any(|error| error.scope == pa_core::settings::SettingsScope::Global)
+            {
+                return Ok(None);
+            }
+            let Some(routed_model) = pa_core::models::find_exact_model_reference_match(
+                &selected_ref,
+                registry.get_all(),
             )
+            .cloned() else {
+                return Ok(None);
+            };
+            if routed_model.provider == session_model.provider
+                && routed_model.id == session_model.id
+            {
+                return Ok(None);
+            }
+            if carries_images
+                && !routed_model
+                    .input
+                    .contains(&pa_types::ai::ModelInput::Image)
+            {
+                return Ok(None);
+            }
+            if let Some(allowlist) = settings.get_allowed_models() {
+                let selector = format!("{}/{}", routed_model.provider, routed_model.id);
+                if !pa_core::models::model_allowed(&selector, &allowlist) {
+                    return Ok(None);
+                }
+            }
+            if !registry
+                .get_api_key_and_headers(&routed_model, routed_model.headers.as_ref())
+                .ok
+            {
+                return Ok(None);
+            }
+            let clamped = pa_types::ai::clamp_thinking_level(&routed_model, thinking_level);
+            Ok(Some(pa_core::models::ResolvedImageModel {
+                model: routed_model,
+                thinking_level: clamped,
+                service_tier: None,
+            }))
         },
     );
     let swap_target = {
@@ -1869,6 +1938,14 @@ async fn run_prompts(
         boundary
             .run_pre_turn(engine, model, api_key.clone())
             .await?;
+        let route_cancel = tokio_util::sync::CancellationToken::new();
+        let selected_route = engine
+            .sticky_model_router()
+            .select_for_prompt(prompt, &route_cancel)
+            .await;
+        if selected_route.is_none() {
+            engine.sticky_model_router().clear();
+        }
         // The prompt runs under the shared auto-retry loop: a transient
         // provider failure backs off and re-issues the turn instead of
         // failing the run (the daemon engine's contract, wired into the
@@ -2223,6 +2300,7 @@ mod tests {
             home.path().to_path_buf(),
             agent_dir,
             session_model,
+            std::sync::Arc::new(std::sync::OnceLock::new()),
         );
         let expected_route = pa_core::models::ResolvedImageModel {
             model: fixture_model("image-model"),
@@ -2397,6 +2475,231 @@ mod tests {
                 .any(|service| service.service_id == "my-local"),
             "the dropped source no longer resolves"
         );
+    }
+
+    #[tokio::test]
+    async fn headless_router_applies_sticky_model_and_preserves_image_model_precedence() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct NoopUsageStore;
+        impl pa_core::session_engine::usage_store::UsageStore for NoopUsageStore {
+            fn append_model_usage(
+                &self,
+                _session_id: String,
+                _usage: pa_core::session_engine::model_usage::ModelUsage,
+            ) -> pa_core::session_engine::usage_store::UsageStoreFuture<'_, std::io::Result<()>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn append_custom_entry(
+                &self,
+                _session_id: String,
+                _custom_type: String,
+                _data: serde_json::Value,
+            ) -> pa_core::session_engine::usage_store::UsageStoreFuture<'_, std::io::Result<()>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn observe_billed_rows(
+                &self,
+                _sink: pa_core::session::billed_row::BilledRowSink,
+            ) -> pa_core::session_engine::usage_store::UsageStoreFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut expected_len: Option<usize> = None;
+            while let Ok(n) = stream.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                req_bytes.extend_from_slice(&chunk[..n]);
+                if expected_len.is_none() {
+                    if let Some(header_end) = req_bytes
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&req_bytes[..header_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_len = Some(header_end + 4 + content_len);
+                    }
+                }
+                if expected_len.is_some_and(|total| req_bytes.len() >= total) {
+                    break;
+                }
+            }
+            let body = serde_json::json!({
+                "answers": {
+                    "route": {
+                        "choice": "mock-provider/fast-model",
+                        "confidence": 0.96
+                    }
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK
+content-type: application/json
+content-length: {}
+connection: close
+
+{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let home = tempfile::TempDir::new().unwrap();
+        let agent_dir = home.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("models.json"),
+            serde_json::json!({
+                "providers": {
+                    "mock-sys1": {
+                        "baseUrl": format!("http://{addr}"),
+                        "apiKey": "test-key",
+                        "api": "systemone",
+                        "models": [
+                            { "id": "decide-v1", "input": ["text"] }
+                        ]
+                    },
+                    "mock-provider": {
+                        "baseUrl": "https://mock.example",
+                        "apiKey": "test-key",
+                        "api": "openai-completions",
+                        "models": [
+                            { "id": "session-model", "input": ["text"] },
+                            { "id": "fast-model", "input": ["text"] },
+                            { "id": "vision-model", "input": ["text", "image"] }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({
+                "decisionModel": "mock-sys1/decide-v1",
+                "imageModel": "mock-provider/vision-model",
+                "interventions": {
+                    "enabled": true,
+                    "modelRouter": {
+                        "enabled": true,
+                        "sticky": true,
+                        "candidates": [
+                            { "model": "mock-provider/fast-model", "description": "Quick tasks" },
+                            { "model": "mock-provider/session-model", "description": "Deep tasks" }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let auth = pa_core::auth::AuthStorage::create(&agent_dir);
+        let registry = pa_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
+        let session_model = pa_core::models::find_exact_model_reference_match(
+            "mock-provider/session-model",
+            registry.get_all(),
+        )
+        .unwrap()
+        .clone();
+        let provider_target = std::sync::Arc::new(std::sync::RwLock::new(Some(
+            pa_core::session_engine::provider_adapter::ProviderTarget {
+                api_key: Some("test-key".to_string()),
+                headers: None,
+                model: session_model.clone(),
+                service_tier: None,
+            },
+        )));
+        let armed_target = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sticky_slot = std::sync::Arc::new(std::sync::OnceLock::new());
+        let router = super::headless_image_model_router(
+            &provider_target,
+            std::sync::Arc::clone(&armed_target),
+            home.path().to_path_buf(),
+            agent_dir.clone(),
+            session_model,
+            std::sync::Arc::clone(&sticky_slot),
+        );
+
+        let settings_manager = std::sync::Arc::new(std::sync::Mutex::new(
+            pa_core::settings::SettingsManager::create(home.path(), &agent_dir),
+        ));
+        let runner = std::sync::Arc::new(
+            pa_core::session_engine::interventions::DecisionInterventionRunner::new(
+                settings_manager,
+                agent_dir.clone(),
+                None,
+                "test-session".to_string(),
+                std::sync::Arc::new(NoopUsageStore),
+                std::sync::Arc::new(pa_core::session_engine::telemetry::SessionCounters::default()),
+            ),
+        );
+        let sticky = std::sync::Arc::new(
+            pa_core::session_engine::interventions::model_router::StickyModelRouter::new(runner),
+        );
+        let _ = sticky_slot.set(std::sync::Arc::clone(&sticky));
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert_eq!(
+            sticky
+                .select_for_prompt("quick rename", &cancel)
+                .await
+                .as_deref(),
+            Some("mock-provider/fast-model")
+        );
+
+        // Text-only turn routes to the pinned sticky model.
+        let text_route = (router.decide)(false, pa_types::ai::ModelThinkingLevel::Medium)
+            .expect("sticky route resolves")
+            .expect("sticky model selected");
+        assert_eq!(text_route.model.id, "fast-model");
+
+        // Image-carrying turn gives `imageModel` precedence over sticky routing.
+        let image_route = (router.decide)(true, pa_types::ai::ModelThinkingLevel::Medium)
+            .expect("image route resolves")
+            .expect("image model selected");
+        assert_eq!(image_route.model.id, "vision-model");
+
+        // Enforcing `allowedModels` blocks a disallowed sticky candidate.
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({
+                "decisionModel": "mock-sys1/decide-v1",
+                "imageModel": "mock-provider/vision-model",
+                "allowedModels": ["mock-provider/session-model"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let blocked_route = (router.decide)(false, pa_types::ai::ModelThinkingLevel::Medium)
+            .expect("disallowed sticky candidate fails open");
+        assert!(blocked_route.is_none());
+
+        let _ = server.await;
     }
 }
 

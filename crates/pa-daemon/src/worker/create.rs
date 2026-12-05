@@ -129,6 +129,9 @@ impl Worker {
                 *agent_engine.autonomous.lock().await =
                     pa_core::autonomous::create_autonomous_runtime_state(Some(autonomous), None);
             }
+            if let Some(children) = &agent_engine.children {
+                children.set_decision_model_override(resources.decision_model.clone());
+            }
             *agent_engine
                 .create_resources
                 .write()

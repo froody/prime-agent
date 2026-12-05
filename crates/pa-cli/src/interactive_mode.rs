@@ -545,6 +545,7 @@ fn build_tui_options(
         model_selection: ModelSelection {
             provider: config.provider.clone(),
             model: config.model.clone(),
+            decision_model: config.decision_model.clone(),
             api_key: config.api_key.clone(),
             // The worker clamps `--thinking` to the model's levels.
             thinking: config.thinking,

@@ -35,6 +35,38 @@ pub enum SettingsSubmenu {
     Warnings,
     /// "Default Service Tier" (TS `SERVICE_TIER_OPTIONS`).
     ServiceTier,
+    /// Decision model selector: `systemone` / `decisions-api` models first, plus `(unset)`.
+    DecisionModel { models: Vec<String> },
+}
+
+/// Option label for clearing `decisionModel` inside the decision-model submenu.
+pub const DECISION_MODEL_UNSET_OPTION: &str = "(unset)";
+
+/// Display label on the `"decision-model"` row when no decision model is configured.
+const DECISION_MODEL_UNSET_DISPLAY: &str = "unset";
+
+/// Ordered decision-model submenu choices from the model catalog: models
+/// backed by `api == "systemone"` or `api == "decisions-api"` appear first,
+/// followed by the remaining catalog models (deduplicated by `provider/id`)
+/// and `"(unset)"`.
+#[must_use]
+pub fn decision_model_choices(models: &[pa_types::ai::Model]) -> Vec<String> {
+    let is_decision_api =
+        |model: &pa_types::ai::Model| model.api == "systemone" || model.api == "decisions-api";
+    let mut seen = std::collections::HashSet::new();
+    let mut choices = Vec::new();
+    for model in models
+        .iter()
+        .filter(|model| is_decision_api(model))
+        .chain(models.iter().filter(|model| !is_decision_api(model)))
+    {
+        let selector = format!("{}/{}", model.provider, model.id);
+        if seen.insert(selector.clone()) {
+            choices.push(selector);
+        }
+    }
+    choices.push(DECISION_MODEL_UNSET_OPTION.to_string());
+    choices
 }
 
 /// The service-tier descriptions the TS settings submenu lists.
@@ -374,6 +406,39 @@ pub fn settings_menu_rows(current: &SettingsCurrentValues) -> Vec<SettingsMenuRo
                 themes: current.available_themes.clone(),
             }),
         },
+        SettingsMenuRow {
+            id: "decision-model",
+            label: "Decision model",
+            description: "Model for decision-API calls (systemone / decisions-api models listed first)",
+            current: current
+                .decision_model
+                .clone()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| DECISION_MODEL_UNSET_DISPLAY.to_string()),
+            values: None,
+            submenu: Some(SettingsSubmenu::DecisionModel {
+                models: {
+                    let mut models = current.available_decision_models.clone();
+                    if let Some(selected) = current
+                        .decision_model
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                    {
+                        if !models.iter().any(|item| item == selected) {
+                            let insert_at = models
+                                .iter()
+                                .position(|item| item == DECISION_MODEL_UNSET_OPTION)
+                                .unwrap_or(models.len());
+                            models.insert(insert_at, selected.to_string());
+                        }
+                    }
+                    if !models.iter().any(|item| item == DECISION_MODEL_UNSET_OPTION) {
+                        models.push(DECISION_MODEL_UNSET_OPTION.to_string());
+                    }
+                    models
+                },
+            }),
+        },
     ]
 }
 
@@ -411,6 +476,8 @@ pub struct SettingsCurrentValues {
     pub available_thinking_levels: Vec<String>,
     pub theme: String,
     pub available_themes: Vec<String>,
+    pub decision_model: Option<String>,
+    pub available_decision_models: Vec<String>,
 }
 
 impl SettingsMenu {
@@ -573,13 +640,23 @@ impl SettingsMenu {
         };
         let row = &mut self.rows[row_index];
         if let Some(kind) = row.submenu.clone() {
-            // The tier submenu preselects the row's current tier.
+            // Submenus preselect the row's current value when present.
             let selected = match &kind {
                 SettingsSubmenu::ServiceTier => SERVICE_TIER_CHOICES
                     .iter()
                     .position(|tier| *tier == row.current)
                     .unwrap_or(0),
-                _ => 0,
+                SettingsSubmenu::DecisionModel { models } => {
+                    let target = if row.current == DECISION_MODEL_UNSET_DISPLAY {
+                        DECISION_MODEL_UNSET_OPTION
+                    } else {
+                        row.current.as_str()
+                    };
+                    models.iter().position(|model| model == target).unwrap_or(0)
+                }
+                SettingsSubmenu::Thinking { .. }
+                | SettingsSubmenu::Theme { .. }
+                | SettingsSubmenu::Warnings => 0,
             };
             self.sub = Some(SubmenuState {
                 row: row_index,
@@ -628,6 +705,7 @@ impl SettingsMenu {
             SettingsSubmenu::Theme { themes } => themes.len(),
             SettingsSubmenu::Warnings => 1,
             SettingsSubmenu::ServiceTier => SERVICE_TIER_CHOICES.len(),
+            SettingsSubmenu::DecisionModel { models } => models.len(),
         };
         if kb.matches(key, "tui.select.up") {
             if options > 0 {
@@ -683,11 +761,23 @@ impl SettingsMenu {
                         id: row_id,
                         value: tier.to_string(),
                     }),
+                SettingsSubmenu::DecisionModel { models } => {
+                    models
+                        .get(sub.selected)
+                        .map(|model| SettingsMenuAction::Change {
+                            id: row_id,
+                            value: model.clone(),
+                        })
+                }
             };
             // A value select closes the submenu and updates the row's displayed value.
             if let Some(action) = value {
-                if let SettingsMenuAction::Change { value, .. } = &action {
-                    self.rows[sub.row].current.clone_from(value);
+                if let SettingsMenuAction::Change { id, value } = &action {
+                    if *id == "decision-model" && value == DECISION_MODEL_UNSET_OPTION {
+                        self.rows[sub.row].current = DECISION_MODEL_UNSET_DISPLAY.to_string();
+                    } else {
+                        self.rows[sub.row].current.clone_from(value);
+                    }
                 }
                 return action;
             }
@@ -898,6 +988,18 @@ impl SettingsMenu {
                         .map(|tier| (tier.to_string(), Some(service_tier_description(tier))))
                         .collect(),
                 ),
+                SettingsSubmenu::DecisionModel { models } => (
+                    "Decision Model",
+                    "Model for decision-API calls (systemone / decisions-api models listed first)",
+                    models
+                        .iter()
+                        .map(|model| {
+                            let detail = (model == DECISION_MODEL_UNSET_OPTION)
+                                .then_some("Clear decision model override");
+                            (model.clone(), detail)
+                        })
+                        .collect(),
+                ),
             };
         let mut lines: Vec<crate::Line> = Vec::new();
         // The list view's full-width top rule stays over the submenu too (the
@@ -943,6 +1045,14 @@ impl SettingsMenu {
                 vec![crate::Span::raw(value.clone())],
                 &trailing,
                 selected,
+            ));
+        }
+        if start > 0 || end < options.len() {
+            lines.push(crate::menu_panel::scroll_row(
+                theme,
+                width,
+                sub.selected + 1,
+                options.len(),
             ));
         }
         lines.push(Vec::new());

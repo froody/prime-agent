@@ -106,13 +106,15 @@ mod worker;
 pub use command::{
     CycleDirection, DaemonCommand, DaemonCommandEnvelope, DaemonCommandFrameType,
     DaemonCommandWire, DaemonSessionLifecycle, ForkPosition, PromptInput, StreamingBehavior,
-    TranscriptPage, ACTIVITY_POLL_INTERVAL,
+    ToolConfirmationDecision, TranscriptPage, ACTIVITY_POLL_INTERVAL,
 };
 pub use outbound::{
     DaemonClosingReason, DaemonErrorInfo, DaemonEventEnvelope, DaemonOutbound,
     DaemonPeerTransportTicket, DaemonResponse, DaemonRuntimeIdentity, DaemonSavedSessionInfo,
     DaemonSessionClosedReason, DaemonSessionSnapshot, SnapshotPurpose, SocketIdentity,
-    KERNEL_NOT_RUNNING_MESSAGE, SUPERVISOR_SHUTTING_DOWN_MESSAGE, UPDATE_RESTART_PREPARING_MESSAGE,
+    ToolConfirmationRequestEvent, ToolConfirmationResolvedEvent, KERNEL_NOT_RUNNING_MESSAGE,
+    SUPERVISOR_SHUTTING_DOWN_MESSAGE, TOOL_CONFIRMATION_REQUEST_EVENT_TYPE,
+    TOOL_CONFIRMATION_RESOLVED_EVENT_TYPE, UPDATE_RESTART_PREPARING_MESSAGE,
 };
 pub use plane::{
     command_plane, is_daemon_mutating_command, is_session_plane_daemon_command,

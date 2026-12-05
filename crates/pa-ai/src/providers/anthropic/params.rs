@@ -323,4 +323,50 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn simple_tool_choice_serializes_forced_tool() {
+        let model = Model {
+            id: "claude-sonnet-4-6".into(),
+            name: "Claude Sonnet 4.6".into(),
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            base_url: "https://api.anthropic.com".into(),
+            reasoning: false,
+            thinking_level_map: None,
+            input: vec![ModelInput::Text],
+            cost: zero_model_cost(),
+            context_window: 200_000,
+            max_tokens: 64_000,
+            max_tokens_explicit: false,
+            featured: None,
+            headers: None,
+            compat: None,
+            serving: None,
+        };
+        let simple = crate::types::SimpleStreamOptions {
+            base: crate::types::StreamOptions {
+                tool_choice: Some(crate::types::SimpleToolChoice::Tool {
+                    name: "submit_decision".into(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let base =
+            crate::providers::simple_options::build_base_options(&model, Some(&simple), None);
+        let options = AnthropicOptions::from_base(base);
+        let params = build_params(
+            &model,
+            &Context::default(),
+            false,
+            Some(&options),
+            None,
+            ThinkingBlockBinding::Default,
+        );
+        assert_eq!(
+            params.get("tool_choice"),
+            Some(&json!({ "type": "tool", "name": "submit_decision" }))
+        );
+    }
 }

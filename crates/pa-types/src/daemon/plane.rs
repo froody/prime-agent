@@ -95,7 +95,8 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "get_last_assistant_text"
         | "get_system_prompt"
         | "get_tool_definition"
-        | "set_session_entry_label" => Session,
+        | "set_session_entry_label"
+        | "resolve_tool_confirmation" => Session,
         _ => Control,
     }
 }
@@ -192,6 +193,7 @@ mod tests {
             "get_state",
             "get_last_assistant_text",
             "start_side_question",
+            "resolve_tool_confirmation",
         ] {
             assert!(is_session_plane_daemon_command(session), "{session}");
         }

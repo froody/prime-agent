@@ -155,9 +155,10 @@ pub struct ModelSelection {
     pub api_key: Option<String>,
     /// The requested thinking level (`--thinking`); the worker clamps it to the supported levels.
     pub thinking: Option<pa_types::ai::ModelThinkingLevel>,
-    /// The requested delegation effort (`--subagent-effort`); the worker
-    /// layers it into the session prompt and seeds child inheritance.
-    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
+    /// Subagent reasoning effort cap (`--subagent-effort`).
+    pub subagent_effort: Option<String>,
+    /// Optional session-scoped override for `decisionModel` (`--decision-model`).
+    pub decision_model: Option<String>,
 }
 
 /// Adoption telemetry for interactive-view interactions: the composition
@@ -458,6 +459,9 @@ impl InteractiveOptions {
         }
         if let Some(effort) = self.model_selection.subagent_effort {
             config["subagentEffort"] = json!(effort.wire_name());
+        }
+        if let Some(decision_model) = &self.model_selection.decision_model {
+            config["decisionModel"] = json!(decision_model);
         }
         // `telemetryDisabled` rides the runtime config: a resume's create reads it back.
         if self.telemetry_disabled == Some(true) {

@@ -24,6 +24,13 @@ pub trait UsageStore: Send + Sync {
 
     /// Report every row this store appends from now on that bills a model
     /// call: the store is the one place each billed row lands exactly once.
+    fn append_custom_entry(
+        &self,
+        session_id: String,
+        custom_type: String,
+        data: serde_json::Value,
+    ) -> UsageStoreFuture<'_, std::io::Result<()>>;
+
     fn observe_billed_rows(&self, sink: BilledRowSink) -> UsageStoreFuture<'_, ()>;
 }
 
@@ -44,6 +51,24 @@ impl UsageStore for SessionUsageStore {
                 .await
                 .append_custom_entry(MODEL_USAGE_CUSTOM_TYPE, Some(data))?;
             Ok(())
+        })
+    }
+
+    fn append_custom_entry(
+        &self,
+        session_id: String,
+        custom_type: String,
+        data: serde_json::Value,
+    ) -> UsageStoreFuture<'_, std::io::Result<()>> {
+        let session = std::sync::Arc::clone(&self.0);
+        Box::pin(async move {
+            let mut manager = session.lock().await;
+            if manager.get_session_id() != session_id {
+                return Ok(());
+            }
+            manager
+                .append_custom_entry(&custom_type, Some(data))
+                .map(|_| ())
         })
     }
 
