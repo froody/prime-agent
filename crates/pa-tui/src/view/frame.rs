@@ -140,7 +140,7 @@ impl AgentView {
                     dock.extend(self.render_share_loader(&loader, width));
                     Some(dock)
                 }
-                Some(Overlay::Confirm { panel, .. }) => {
+                Some(Overlay::Confirm { panel, .. } | Overlay::ToolConfirmation { panel, .. }) => {
                     dock.extend(panel.render(&self.theme, width, kb));
                     Some(dock)
                 }

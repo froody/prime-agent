@@ -37,6 +37,7 @@ pub use stream::{
     complete, complete_simple, context_contains_images, is_unsupported_image_input_error, stream,
     stream_simple, stream_simple_with_image_downgrade_hook,
 };
+pub use types::SimpleToolChoice;
 
 // Cross-crate surface consumed by the agent layer (pa-ai owned).
 pub mod utils {

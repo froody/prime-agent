@@ -1383,6 +1383,27 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Resolve a pending interactive tool-confirmation prompt for one session.
+    ResolveToolConfirmation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        request_id: String,
+        decision: ToolConfirmationDecision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+}
+
+/// User decision for a pending interactive tool-confirmation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolConfirmationDecision {
+    ApproveOnce,
+    ApproveSession,
+    Deny,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1423,5 +1444,18 @@ mod tests {
     #[test]
     fn mark_anthropic_warning_shown_roundtrip() {
         rt::<DaemonCommand>(r#"{"type":"mark_anthropic_warning_shown","activeSessionId":"s1"}"#);
+    }
+
+    #[test]
+    fn resolve_tool_confirmation_roundtrip() {
+        rt::<DaemonCommand>(
+            r#"{"type":"resolve_tool_confirmation","activeSessionId":"s1","requestId":"req-1","decision":"approve_once"}"#,
+        );
+        rt::<DaemonCommand>(
+            r#"{"type":"resolve_tool_confirmation","activeSessionId":"s1","requestId":"req-2","decision":"approve_session"}"#,
+        );
+        rt::<DaemonCommand>(
+            r#"{"type":"resolve_tool_confirmation","activeSessionId":"s1","requestId":"req-3","decision":"deny","reason":"too risky"}"#,
+        );
     }
 }

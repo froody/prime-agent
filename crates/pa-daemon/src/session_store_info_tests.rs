@@ -1200,3 +1200,86 @@ fn a_non_holder_fold_writes_no_sidecar() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// `"decision"` custom entries bill identically across full scan and
+/// sidecar-resumed scan, and a v4 sidecar (written before decision rows
+/// were folded) is rejected and rescanned cold.
+#[test]
+fn decision_custom_entries_fold_identically_and_invalidate_v4_sidecar() {
+    let dir = test_dir();
+    let path = dir.join("decision-sidecar.jsonl");
+    let decision = |id: &str, input: u64, output: u64, total_cost: f64| {
+        json!({
+            "type": "custom",
+            "id": id,
+            "timestamp": "2026-09-23T00:00:01.000Z",
+            "customType": pa_core::session::billed_row::DECISION_CUSTOM_TYPE,
+            "data": {
+                "provider": "decision-prov",
+                "modelId": "decision-model",
+                "usage": {
+                    "input": input,
+                    "output": output,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": input + output,
+                    "cost": {
+                        "input": 0.0,
+                        "output": 0.0,
+                        "cacheRead": 0.0,
+                        "cacheWrite": 0.0,
+                        "total": total_cost,
+                    }
+                }
+            }
+        })
+    };
+    append_rows(
+        &path,
+        &[
+            json!({"type":"session","id":"dec","timestamp":"2026-09-23T00:00:00.000Z","cwd":"/test"}),
+            json!({"type":"message","id":"u1","timestamp":"2026-09-23T00:00:00.000Z",
+                "message":{"role":"user","content":"decide","timestamp":1_790_110_000_000_u64}}),
+            decision("d1", 100, 20, 0.05),
+        ],
+    );
+    let initial = read_session_info(&path).unwrap();
+    assert_eq!(initial.usage_rows, 1);
+    assert_eq!(initial.usage.as_ref().unwrap().input_tokens, 100);
+    assert_eq!(initial.usage.as_ref().unwrap().output_tokens, 20);
+    assert_fold_matches(&path);
+
+    // Persist a v5 sidecar, drop the in-process cache, append a second decision
+    // row, and verify the sidecar-resumed fold matches a cold full scan.
+    super::persist_info_sidecar(&path);
+    let sidecar_path = path.with_extension("info-cache.json");
+    assert!(sidecar_path.is_file());
+    let persisted: Value = serde_json::from_slice(&fs::read(&sidecar_path).unwrap()).unwrap();
+    assert_eq!(persisted["version"], json!(5));
+
+    super::session_info_cache()
+        .lock()
+        .unwrap()
+        .drop_state(&path);
+    append_rows(&path, &[decision("d2", 200, 30, 0.10)]);
+    let resumed = read_session_info(&path).unwrap();
+    assert_eq!(resumed.usage_rows, 2);
+    assert_eq!(resumed.usage.as_ref().unwrap().input_tokens, 300);
+    assert_eq!(resumed.usage.as_ref().unwrap().output_tokens, 50);
+    assert_fold_matches(&path);
+
+    // Downgrade the sidecar to v4 with stale poisoned state: the loader must
+    // reject v4 and rescan cold to the true usage totals.
+    let mut stale_v4 = persisted;
+    stale_v4["version"] = json!(4);
+    stale_v4["state"]["acc"]["name"] = json!("stale-v4-name");
+    fs::write(&sidecar_path, serde_json::to_vec(&stale_v4).unwrap()).unwrap();
+    super::session_info_cache()
+        .lock()
+        .unwrap()
+        .drop_state(&path);
+    let rescanned = read_session_info(&path).unwrap();
+    assert_eq!(rescanned, resumed);
+    assert_eq!(rescanned.name, None);
+    fs::remove_dir_all(dir).unwrap();
+}

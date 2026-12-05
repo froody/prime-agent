@@ -10,7 +10,8 @@ use super::load::from_value_lenient;
 use super::merge::{deep_merge, migrate};
 use super::storage::{SettingsScope, SettingsStorage};
 use super::types::{
-    QueueModeSetting, Settings, ThinkingLevelSetting, TransportSetting, UpdateChannel,
+    InterventionsSettings, QueueModeSetting, Settings, ThinkingLevelSetting, TransportSetting,
+    UpdateChannel,
 };
 
 pub const RECENT_MODELS_LIMIT: usize = 20;
@@ -611,6 +612,36 @@ impl SettingsManager {
             .as_ref()
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
+    }
+
+    /// The "provider/model-id" (or bare id) reference serving decision requests
+    /// (`rlm.decide`, decision children, and decision-powered interventions).
+    /// Unset or blank disables the decision model.
+    #[must_use]
+    pub fn get_decision_model(&self) -> Option<String> {
+        self.merged
+            .decision_model
+            .as_ref()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+    }
+
+    /// Persist `decisionModel` to the global settings scope (`None` or blank clears it).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the global settings file cannot be written.
+    pub fn set_decision_model(&mut self, model: Option<&str>) -> Result<()> {
+        self.global.decision_model = model
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.save_global(&["decisionModel"])
+    }
+
+    /// Effective opt-in runtime interventions settings (all disabled by default).
+    #[must_use]
+    pub fn get_interventions(&self) -> InterventionsSettings {
+        self.merged.interventions.clone().unwrap_or_default()
     }
 
     /// The daemon-level model allowlist (settings `allowedModels`), enforced at every

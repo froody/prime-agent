@@ -76,6 +76,7 @@ use config::{GoalRuntimeHandles, ModelResolutionWarning, RestoredSessionModel};
 
 mod reload;
 mod session_engine_impl;
+pub mod tool_confirmation;
 
 mod turn;
 
@@ -292,6 +293,8 @@ pub struct AgentSessionEngine {
     usage_store: std::sync::Mutex<
         Option<std::sync::Arc<dyn pa_core::session_engine::usage_store::UsageStore>>,
     >,
+    tool_confirmation_host:
+        std::sync::Mutex<Option<std::sync::Arc<tool_confirmation::DaemonToolConfirmationHost>>>,
     own_summary: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
     pub(crate) create_resources: std::sync::RwLock<CreateSessionResources>,
     pub(crate) autonomous:

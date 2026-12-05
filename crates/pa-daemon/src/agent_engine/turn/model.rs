@@ -106,9 +106,46 @@ impl AgentSessionEngine {
         if aborted() {
             return TurnResult::Aborted;
         }
-        // A routed image-model episode applies its override BEFORE the
-        // first provider call: the serving target swaps to the image
-        // model (the agent state itself never swaps — per-run, like TS).
+        // When no `imageModel` route is armed (image routing always takes
+        // precedence), consult the session's sticky model router and reuse the
+        // same per-run override seam (`ProviderTarget` + `AgentModelOverride`).
+        if self.armed_image_route().is_none() {
+            let router = self
+                .session
+                .blocking_lock()
+                .as_deref()
+                .map(pa_core::session_engine::engine::SessionEngine::sticky_model_router);
+            if let Some(router) = router {
+                let (selected_ref, carries_images) = match prompt {
+                    TurnPrompt::User {
+                        text,
+                        images,
+                        batch,
+                    } => {
+                        let carries_images =
+                            !images.is_empty() || batch.iter().any(|row| !row.images.is_empty());
+                        let cancel = tokio_util::sync::CancellationToken::new();
+                        let selected = self
+                            .runtime
+                            .block_on(router.select_for_prompt(text, &cancel));
+                        (selected, carries_images)
+                    }
+                    TurnPrompt::Injected(message) => (
+                        router.pinned_model(),
+                        Self::custom_message_carries_images(message),
+                    ),
+                };
+                if aborted() {
+                    return TurnResult::Aborted;
+                }
+                if let Some(selected_ref) = selected_ref {
+                    self.arm_sticky_model_route(&selected_ref, carries_images, &model);
+                }
+            }
+        }
+        // A routed image-model or sticky-model episode applies its override
+        // BEFORE the first provider call: the serving target swaps to the
+        // routed model (the agent state itself never swaps — per-run, like TS).
         self.apply_armed_image_route(&agent);
         let policy = self.retry_policy();
         let failover_policy = self.failover_policy();

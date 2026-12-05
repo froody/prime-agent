@@ -27,9 +27,9 @@ use crate::providers::openai_codex_responses::websocket::{
     acquire_websocket, build_cached_websocket_request_body, release_connection, ContinuationState,
 };
 use crate::providers::openai_responses_shared::{
-    convert_responses_messages, convert_responses_tools, ConvertResponsesMessagesOptions,
-    ConvertResponsesToolsOptions, ReasoningSummary, ResponsesStreamHooks, ResponsesStreamProcessor,
-    OPENAI_TOOL_CALL_PROVIDERS,
+    convert_responses_messages, convert_responses_tools, responses_tool_choice_to_json,
+    ConvertResponsesMessagesOptions, ConvertResponsesToolsOptions, ReasoningSummary,
+    ResponsesStreamHooks, ResponsesStreamProcessor, OPENAI_TOOL_CALL_PROVIDERS,
 };
 use crate::providers::simple_options::build_base_options;
 use crate::registry::Provider;
@@ -729,7 +729,12 @@ fn build_request_body(
     if let Some(session_id) = &options.base.session_id {
         body.insert("prompt_cache_key".into(), json!(session_id));
     }
-    body.insert("tool_choice".into(), json!("auto"));
+    let tool_choice = options
+        .base
+        .tool_choice
+        .as_ref()
+        .map_or_else(|| json!("auto"), responses_tool_choice_to_json);
+    body.insert("tool_choice".into(), tool_choice);
     body.insert("parallel_tool_calls".into(), json!(true));
 
     if let Some(temperature) = options.base.temperature {
@@ -2195,6 +2200,43 @@ mod tests {
                 },
             ),
             None
+        );
+    }
+
+    #[test]
+    fn simple_tool_choice_overrides_default_auto() {
+        let model = serde_json::from_value::<Model>(json!({
+            "id": "gpt-5.1-codex", "name": "GPT-5.1 Codex",
+            "api": "openai-codex-responses", "provider": "openai-codex",
+            "baseUrl": "https://chatgpt.com/backend-api", "reasoning": true,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 200_000, "maxTokens": 32_768
+        }))
+        .unwrap();
+
+        let default_body = build_request_body(
+            &model,
+            &Context::default(),
+            &OpenAICodexResponsesOptions::default(),
+        );
+        assert_eq!(default_body.get("tool_choice"), Some(&json!("auto")));
+
+        let simple = SimpleStreamOptions {
+            base: StreamOptions {
+                tool_choice: Some(crate::types::SimpleToolChoice::Tool {
+                    name: "submit_decision".into(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let options =
+            OpenAICodexResponsesOptions::from_base(build_base_options(&model, Some(&simple), None));
+        let forced_body = build_request_body(&model, &Context::default(), &options);
+        assert_eq!(
+            forced_body.get("tool_choice"),
+            Some(&json!({ "type": "function", "name": "submit_decision" }))
         );
     }
 }

@@ -421,6 +421,9 @@ pub struct Settings {
     /// id), resolved through the model registry exactly like `imageModel`.
     /// Unset (or unresolvable): the Decision API stays off.
     pub decision_model: Option<String>,
+    /// Opt-in runtime interventions powered by `decisionModel` (all disabled by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interventions: Option<InterventionsSettings>,
     /// Default wait budget for user `python_repl` cells, in milliseconds
     /// (default [`DEFAULT_PYTHON_CELL_TIMEOUT_MS`]; `0` disables). A cell
     /// outliving it auto-backgrounds: the call returns early, the cell
@@ -488,4 +491,152 @@ pub struct Settings {
     /// Unknown keys survive load/save round-trips (forward compatibility).
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What a decision-powered intervention does when the decision model call fails,
+/// times out, or returns an unparseable reply.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum InterventionErrorPolicy {
+    /// Fail closed: deny or block the action on error.
+    #[default]
+    Deny,
+    /// Fail open: allow the action to proceed on error.
+    Proceed,
+}
+
+/// Configuration for the `before_tool_call` risk-gating intervention.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolRiskGateSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Minimum confidence required to trust an allow decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f64>,
+    /// Behavior when the decision model call fails or times out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_error: Option<InterventionErrorPolicy>,
+    /// Whether headless surfaces block (`true`) or proceed (`false`) when a decision requests confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless_block_on_confirm: Option<bool>,
+    /// Whether medium-risk or uncertain tool calls ask the confirmation host (`true`, default)
+    /// or block immediately (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_on_medium_risk: Option<bool>,
+    /// Whether `ApproveSession` caches the approved tool name for subsequent calls in the same session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_session_trust: Option<bool>,
+    /// Tool names that bypass the risk gate immediately without a decision call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
+    /// Optional custom risk-assessment policy rubric passed to the decision model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    /// Per-call timeout override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Configuration for the `after_tool_call` prompt-injection guard intervention.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InjectionGuardSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Minimum confidence required to act on a positive injection detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f64>,
+    /// Action mode when injection is detected: `"annotate"`, `"redact"`, `"quarantine"`, or `"block"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// When `true`, replace detected tool output with a quarantine notice instead of prepending a warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_on_detect: Option<bool>,
+    /// Behavior when the decision model call fails or times out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_error: Option<InterventionErrorPolicy>,
+    /// Per-call timeout override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Configuration for the `after_model_call` steering-critic intervention.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SteeringCriticSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Minimum confidence required to trigger a steering injection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f64>,
+    /// Maximum number of critic steering interventions per run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_interventions_per_run: Option<u32>,
+    /// Whether to evaluate turns that emitted tool calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_tool_call_turns: Option<bool>,
+    /// Whether to evaluate final assistant text turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_final_turns: Option<bool>,
+    /// Optional custom critic rubric passed to the decision model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Behavior when the decision model call fails or times out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_error: Option<InterventionErrorPolicy>,
+    /// Per-call timeout override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// One candidate model target for the `before_invocation` sticky model router.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRouteCandidate {
+    pub model: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Configuration for the `before_invocation` sticky model router intervention.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRouterSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Candidate models the decision model chooses among.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<ModelRouteCandidate>,
+    /// Minimum confidence required to override the session's current model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f64>,
+    /// When `true`, lock the chosen model for the remainder of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky: Option<bool>,
+    /// Per-call timeout override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Opt-in runtime interventions powered by the configured `decisionModel`.
+/// All interventions default to disabled so behavior is unchanged unless configured.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InterventionsSettings {
+    /// Master switch; all interventions stay disabled unless explicitly enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Optional model selector override used exclusively for interventions
+    /// (takes precedence over `--decision-model` and `decisionModel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_risk_gate: Option<ToolRiskGateSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection_guard: Option<InjectionGuardSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_critic: Option<SteeringCriticSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_router: Option<ModelRouterSettings>,
 }

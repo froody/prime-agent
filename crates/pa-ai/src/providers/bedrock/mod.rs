@@ -82,8 +82,10 @@ pub struct BedrockOptions {
 
 impl BedrockOptions {
     pub fn from_base(base: StreamOptions) -> Self {
+        let tool_choice = base.tool_choice.as_ref().map(BedrockToolChoice::from);
         Self {
             base,
+            tool_choice,
             ..Default::default()
         }
     }
@@ -814,29 +816,17 @@ pub fn stream_simple_bedrock(
     let thinking_budgets = options.and_then(|options| options.thinking_budgets.clone());
 
     if reasoning.is_none() || reasoning == Some(ModelThinkingLevel::Off) {
-        return stream_bedrock(
-            model,
-            context,
-            Some(&BedrockOptions {
-                base,
-                reasoning: Some(ModelThinkingLevel::Off),
-                ..Default::default()
-            }),
-        );
+        let mut bedrock_options = BedrockOptions::from_base(base);
+        bedrock_options.reasoning = Some(ModelThinkingLevel::Off);
+        return stream_bedrock(model, context, Some(&bedrock_options));
     }
 
     if is_anthropic_claude_model(model) {
         if supports_adaptive_thinking(&model.id, Some(&model.name)) {
-            return stream_bedrock(
-                model,
-                context,
-                Some(&BedrockOptions {
-                    base,
-                    reasoning,
-                    thinking_budgets,
-                    ..Default::default()
-                }),
-            );
+            let mut bedrock_options = BedrockOptions::from_base(base);
+            bedrock_options.reasoning = reasoning;
+            bedrock_options.thinking_budgets = thinking_budgets;
+            return stream_bedrock(model, context, Some(&bedrock_options));
         }
 
         let ceiling = crate::stream::thinking_max_tokens_ceiling(model, context);
@@ -882,31 +872,19 @@ pub fn stream_simple_bedrock(
             _ => budgets.high = Some(adjusted.1),
         }
 
-        return stream_bedrock(
-            model,
-            context,
-            Some(&BedrockOptions {
-                base: StreamOptions {
-                    max_tokens: Some(adjusted.0),
-                    ..base
-                },
-                reasoning,
-                thinking_budgets: Some(budgets),
-                ..Default::default()
-            }),
-        );
+        let mut bedrock_options = BedrockOptions::from_base(StreamOptions {
+            max_tokens: Some(adjusted.0),
+            ..base
+        });
+        bedrock_options.reasoning = reasoning;
+        bedrock_options.thinking_budgets = Some(budgets);
+        return stream_bedrock(model, context, Some(&bedrock_options));
     }
 
-    stream_bedrock(
-        model,
-        context,
-        Some(&BedrockOptions {
-            base,
-            reasoning,
-            thinking_budgets,
-            ..Default::default()
-        }),
-    )
+    let mut bedrock_options = BedrockOptions::from_base(base);
+    bedrock_options.reasoning = reasoning;
+    bedrock_options.thinking_budgets = thinking_budgets;
+    stream_bedrock(model, context, Some(&bedrock_options))
 }
 
 /// Registry provider for the `bedrock-converse-stream` API.

@@ -81,6 +81,7 @@ pub fn build_base_options(
         timeout_ms: base.timeout_ms,
         metadata: base.metadata,
         system_prompt_cache_prefix_len: base.system_prompt_cache_prefix_len,
+        tool_choice: base.tool_choice,
     }
 }
 

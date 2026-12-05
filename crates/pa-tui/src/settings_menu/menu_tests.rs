@@ -63,7 +63,8 @@ fn tabs_partition_the_settings_rows() {
                     "transport",
                     "default-service-tier",
                     "long-cache-retention",
-                    "prompt-cache-keepalive"
+                    "prompt-cache-keepalive",
+                    "decision-model"
                 ]
             ),
             (
@@ -761,4 +762,110 @@ fn threshold_control_retains_off_grid_values_and_selects_neighbouring_presets() 
             );
         }
     }
+}
+
+fn catalog_model(provider: &str, id: &str, api: &str) -> pa_types::ai::Model {
+    pa_types::ai::Model {
+        id: id.to_string(),
+        name: id.to_string(),
+        api: api.to_string(),
+        provider: provider.to_string(),
+        base_url: "https://example.invalid".to_string(),
+        reasoning: false,
+        thinking_level_map: None,
+        input: vec![pa_types::ai::ModelInput::Text],
+        cost: pa_types::ai::ModelCost {
+            input: pa_types::JsNumber(0.0),
+            output: pa_types::JsNumber(0.0),
+            cache_read: pa_types::JsNumber(0.0),
+            cache_write: pa_types::JsNumber(0.0),
+        },
+        context_window: 128_000,
+        max_tokens: 4096,
+        max_tokens_explicit: false,
+        featured: None,
+        serving: None,
+        headers: None,
+        compat: None,
+    }
+}
+
+#[test]
+fn decision_model_choices_puts_decision_api_models_first_and_appends_unset() {
+    let models = vec![
+        catalog_model("openai", "gpt-5", "openai-responses"),
+        catalog_model("systemone", "decide-v1", "systemone"),
+        catalog_model("anthropic", "claude-sonnet", "anthropic-messages"),
+        catalog_model("prime-decisions", "judge-v2", "decisions-api"),
+        catalog_model("systemone", "decide-v1", "systemone"),
+    ];
+    assert_eq!(
+        decision_model_choices(&models),
+        vec![
+            "systemone/decide-v1",
+            "prime-decisions/judge-v2",
+            "openai/gpt-5",
+            "anthropic/claude-sonnet",
+            "(unset)",
+        ]
+    );
+}
+
+#[test]
+fn decision_model_row_shows_unset_and_submenu_selects_and_clears() {
+    let values = SettingsCurrentValues {
+        available_decision_models: vec![
+            "systemone/decide-v1".into(),
+            "openai/gpt-5".into(),
+            "(unset)".into(),
+        ],
+        ..Default::default()
+    };
+    let mut menu = SettingsMenu::new(settings_menu_rows(&values));
+    // Jump to the Models tab and filter straight to the decision-model row.
+    menu.handle_key("2", &kb());
+    menu.paste("decision");
+    let rows = render_text(&menu);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Decision model") && row.contains("unset")),
+        "expected unset decision-model row, got {rows:?}"
+    );
+
+    // Enter opens the submenu with "(unset)" preselected (index 2).
+    assert_eq!(menu.handle_key("enter", &kb()), SettingsMenuAction::None);
+    let sub_rows = render_text(&menu);
+    assert!(sub_rows.iter().any(|row| row.contains("Decision Model")));
+    assert!(sub_rows.iter().any(|row| row.contains("› (unset)")));
+
+    // Move up twice to select "systemone/decide-v1".
+    assert_eq!(menu.handle_key("up", &kb()), SettingsMenuAction::None);
+    assert_eq!(menu.handle_key("up", &kb()), SettingsMenuAction::None);
+    assert_eq!(
+        menu.handle_key("enter", &kb()),
+        SettingsMenuAction::Change {
+            id: "decision-model",
+            value: "systemone/decide-v1".into(),
+        }
+    );
+    let updated = render_text(&menu);
+    assert!(updated
+        .iter()
+        .any(|row| row.contains("Decision model") && row.contains("systemone/decide-v1")));
+
+    // Reopening preselects "systemone/decide-v1"; moving to "(unset)" restores "unset" on the row.
+    assert_eq!(menu.handle_key("enter", &kb()), SettingsMenuAction::None);
+    assert_eq!(menu.handle_key("down", &kb()), SettingsMenuAction::None);
+    assert_eq!(menu.handle_key("down", &kb()), SettingsMenuAction::None);
+    assert_eq!(
+        menu.handle_key("enter", &kb()),
+        SettingsMenuAction::Change {
+            id: "decision-model",
+            value: "(unset)".into(),
+        }
+    );
+    let cleared = render_text(&menu);
+    assert!(cleared
+        .iter()
+        .any(|row| row.contains("Decision model") && row.contains("unset")));
 }

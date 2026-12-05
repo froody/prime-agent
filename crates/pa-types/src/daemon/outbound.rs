@@ -6,7 +6,7 @@ use super::rt;
 use super::{
     AgentMessage, DaemonClientId, DaemonCommandId, DaemonEventCursor, DaemonEventId,
     DaemonEventMeta, DaemonEventSequence, DaemonProtocolInfo, DaemonReplayInfo,
-    DaemonServerCapability, Deserialize, JsonMap, Serialize, Value,
+    DaemonServerCapability, Deserialize, JsonMap, Serialize, ToolConfirmationDecision, Value,
 };
 
 // Responses and outbound events
@@ -39,6 +39,36 @@ pub const UPDATE_RESTART_PREPARING_MESSAGE: &str = "Daemon is preparing an updat
 /// kernel carries no live runs; clients read it as such (the TUI's
 /// `/factory off` guard counts zero instead of an unreadable count).
 pub const KERNEL_NOT_RUNNING_MESSAGE: &str = "Kernel is not running";
+
+/// Session event `type` discriminator for [`ToolConfirmationRequestEvent`].
+pub const TOOL_CONFIRMATION_REQUEST_EVENT_TYPE: &str = "tool_confirmation_request";
+
+/// Session event `type` discriminator for [`ToolConfirmationResolvedEvent`].
+pub const TOOL_CONFIRMATION_RESOLVED_EVENT_TYPE: &str = "tool_confirmation_resolved";
+
+/// Session-scoped outbound payload emitted inside `DaemonOutbound::SessionEvent`
+/// (`type = "tool_confirmation_request"`) when a gated tool call requires interactive
+/// human confirmation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolConfirmationRequestEvent {
+    pub request_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub risk_reason: String,
+    pub confidence: f64,
+    pub options: Vec<String>,
+}
+
+/// Session-scoped outbound payload emitted inside `DaemonOutbound::SessionEvent`
+/// (`type = "tool_confirmation_resolved"`) once a pending confirmation request settles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolConfirmationResolvedEvent {
+    pub request_id: String,
+    pub decision: ToolConfirmationDecision,
+}
 
 /// Structured failure info carried on error responses, tagged by `code`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -481,5 +511,73 @@ mod tests {
         let typed: DaemonErrorInfo =
             serde_json::from_str(r#"{"code":"update_restarting"}"#).expect("parse");
         assert_eq!(typed, DaemonErrorInfo::UpdateRestarting);
+    }
+
+    #[test]
+    fn tool_confirmation_events_roundtrip() {
+        let request = ToolConfirmationRequestEvent {
+            request_id: "req-1".into(),
+            tool_call_id: "call-1".into(),
+            tool_name: "bash".into(),
+            summary: "rm -rf /tmp/demo".into(),
+            risk_reason: "destructive command".into(),
+            confidence: 0.92,
+            options: vec![
+                "approve_once".into(),
+                "approve_session".into(),
+                "deny".into(),
+            ],
+        };
+        let request_json = serde_json::to_value(&request).expect("serialize request");
+        assert_eq!(
+            request_json,
+            json!({
+                "requestId": "req-1",
+                "toolCallId": "call-1",
+                "toolName": "bash",
+                "summary": "rm -rf /tmp/demo",
+                "riskReason": "destructive command",
+                "confidence": 0.92,
+                "options": ["approve_once", "approve_session", "deny"]
+            })
+        );
+        let request_event = json!({
+            "type": TOOL_CONFIRMATION_REQUEST_EVENT_TYPE,
+            "requestId": "req-1",
+            "toolCallId": "call-1",
+            "toolName": "bash",
+            "summary": "rm -rf /tmp/demo",
+            "riskReason": "destructive command",
+            "confidence": 0.92,
+            "options": ["approve_once", "approve_session", "deny"]
+        });
+        assert_eq!(
+            serde_json::from_value::<ToolConfirmationRequestEvent>(request_event)
+                .expect("deserialize request"),
+            request
+        );
+
+        let resolved = ToolConfirmationResolvedEvent {
+            request_id: "req-1".into(),
+            decision: ToolConfirmationDecision::ApproveSession,
+        };
+        let resolved_json = serde_json::to_value(&resolved).expect("serialize resolved");
+        assert_eq!(
+            resolved_json,
+            json!({
+                "requestId": "req-1",
+                "decision": "approve_session"
+            })
+        );
+        let resolved_event = json!({
+            "type": TOOL_CONFIRMATION_RESOLVED_EVENT_TYPE,
+            "requestId": "req-1",
+            "decision": "approve_session"
+        });
+        assert_eq!(
+            serde_json::from_value::<ToolConfirmationResolvedEvent>(resolved_event)
+                .expect("deserialize resolved"),
+            resolved
+        );
     }
 }

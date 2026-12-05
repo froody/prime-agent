@@ -38,6 +38,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "providerBackupModel",
     "imageModel",
     "decisionModel",
+    "interventions",
     "autonomous",
     "shellPath",
     "quietStartup",

@@ -89,6 +89,7 @@ impl SessionUi {
             !matches!(
                 overlay,
                 Overlay::Confirm { .. }
+                    | Overlay::ToolConfirmation { .. }
                     | Overlay::ProviderAuth(_)
                     | Overlay::AuthPanel(_)
                     | Overlay::Settings(_)
@@ -465,6 +466,9 @@ impl SessionUi {
             Some(Overlay::Tree(_)) => return self.handle_tree_selector_key(key, view).await,
             Some(Overlay::Fork(_)) => return self.handle_fork_selector_key(key, view).await,
             Some(Overlay::Confirm { .. }) => return self.handle_confirm_key(key, view).await,
+            Some(Overlay::ToolConfirmation { .. }) => {
+                return self.handle_tool_confirmation_key(key, view).await;
+            }
             Some(Overlay::ProviderAuth(_)) => {
                 return self.handle_provider_auth_key(key, view).await;
             }

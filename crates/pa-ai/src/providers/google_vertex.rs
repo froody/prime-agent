@@ -8,7 +8,7 @@ use crate::event_stream::{
     create_assistant_message_event_stream, AssistantMessageEvent, AssistantMessageEventStream,
     AssistantMessageEventWriter,
 };
-use crate::providers::google::{resolve_simple_thinking, GoogleOptions};
+use crate::providers::google::{resolve_simple_thinking, GoogleOptions, GoogleToolChoice};
 use crate::providers::google_shared::{
     convert_messages, convert_tools, get_disabled_thinking_config, API_GOOGLE_VERTEX,
 };
@@ -44,9 +44,10 @@ pub struct GoogleVertexOptions {
 
 impl GoogleVertexOptions {
     pub fn from_base(base: StreamOptions) -> Self {
+        let tool_choice = base.tool_choice.as_ref().map(GoogleToolChoice::from);
         Self {
             base,
-            tool_choice: None,
+            tool_choice,
             thinking: None,
             project: None,
             location: None,
@@ -239,22 +240,9 @@ fn build_params(model: &Model, context: &Context, options: &GoogleVertexOptions)
             if let Some(converted) = convert_tools(tools, false) {
                 body.insert("tools".into(), json!(converted));
             }
-        }
-    }
-    if context
-        .tools
-        .as_ref()
-        .is_some_and(|tools| !tools.is_empty())
-    {
-        if let Some(tool_choice) = options.tool_choice {
-            body.insert(
-                "toolConfig".into(),
-                json!({
-                    "functionCallingConfig": {
-                        "mode": crate::providers::google_shared::map_tool_choice(tool_choice.as_str()),
-                    },
-                }),
-            );
+            if let Some(tool_choice) = &options.tool_choice {
+                body.insert("toolConfig".into(), tool_choice.to_tool_config());
+            }
         }
     }
 
@@ -426,13 +414,8 @@ pub fn stream_simple_google_vertex(
     options: Option<&SimpleStreamOptions>,
 ) -> AssistantMessageEventStream {
     let base = build_base_options(model, options, None);
-    let stream_options = GoogleVertexOptions {
-        base,
-        thinking: Some(resolve_simple_thinking(model, options)),
-        tool_choice: None,
-        project: None,
-        location: None,
-    };
+    let mut stream_options = GoogleVertexOptions::from_base(base);
+    stream_options.thinking = Some(resolve_simple_thinking(model, options));
     stream_google_vertex(model, context, Some(&stream_options))
 }
 
@@ -611,5 +594,39 @@ mod tests {
         assert!(thinking.enabled);
         assert_eq!(thinking.level, None);
         assert_eq!(thinking.budget_tokens, Some(32768));
+    }
+
+    #[test]
+    fn simple_tool_choice_serializes_allowed_function_names() {
+        let model = gemma4_model();
+        let simple = SimpleStreamOptions {
+            base: StreamOptions {
+                tool_choice: Some(crate::types::SimpleToolChoice::Tool {
+                    name: "submit_decision".into(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let options =
+            GoogleVertexOptions::from_base(build_base_options(&model, Some(&simple), None));
+        let context = Context {
+            tools: Some(vec![crate::types::Tool {
+                name: "submit_decision".into(),
+                description: "Submit decision".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            }]),
+            ..Default::default()
+        };
+        let params = build_params(&model, &context, &options);
+        assert_eq!(
+            params.get("toolConfig"),
+            Some(&json!({
+                "functionCallingConfig": {
+                    "mode": "ANY",
+                    "allowedFunctionNames": ["submit_decision"],
+                }
+            }))
+        );
     }
 }

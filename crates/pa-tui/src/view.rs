@@ -85,6 +85,11 @@ pub(crate) enum Overlay {
         panel: crate::confirm::ConfirmPanel,
         pending: crate::session_ui::PendingConfirm,
     },
+    /// A pending interactive tool-confirmation prompt from the daemon.
+    ToolConfirmation {
+        request_id: String,
+        panel: crate::confirm::ConfirmPanel,
+    },
     ProviderAuth(crate::provider_auth::ProviderAuthSelector),
     AuthPanel(crate::auth_panel::AuthPanel),
     /// The `/reload` progress box.
@@ -331,6 +336,7 @@ impl AgentView {
                 | Overlay::Info(_)
                 | Overlay::Fork(_)
                 | Overlay::Confirm { .. }
+                | Overlay::ToolConfirmation { .. }
                 | Overlay::ShareLoader(_)
                 | Overlay::Reload(_),
             ) => true,

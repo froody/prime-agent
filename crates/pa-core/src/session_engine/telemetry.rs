@@ -361,6 +361,13 @@ impl SessionCounters {
         self.with(|values| values.mcp_connector_use_count += 1);
     }
 
+    /// One feature invocation's outcome (`completed`, `failed`, etc.).
+    pub(crate) fn note_feature_outcome(&self, feature: &'static str, outcome: &'static str) {
+        if let Some(key) = pa_telemetry::feature_outcome_key(feature, outcome) {
+            self.with(|values| *values.feature_outcomes.entry(key).or_default() += 1);
+        }
+    }
+
     /// One kernel boot: cold or revived, its outcome, its duration.
     pub fn note_kernel_bootstrap(&self, cold: bool, succeeded: bool, duration_ms: u64) {
         self.with(|values| {

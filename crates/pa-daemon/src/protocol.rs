@@ -173,6 +173,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "kill_persistent_shell",
     "get_session_messages",
     "search_session_content",
+    "resolve_tool_confirmation",
 ];
 
 /// Parsed client command envelope.
@@ -893,6 +894,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::MarkAnthropicWarningShown {
             active_session_id, ..
         }
+        | DaemonCommand::ResolveToolConfirmation {
+            active_session_id, ..
+        }
         | DaemonCommand::RetryWorker {
             active_session_id, ..
         }
@@ -1077,6 +1081,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetToolDefinition { .. } => "get_tool_definition",
         DaemonCommand::SetSessionEntryLabel { .. } => "set_session_entry_label",
         DaemonCommand::MarkAnthropicWarningShown { .. } => "mark_anthropic_warning_shown",
+        DaemonCommand::ResolveToolConfirmation { .. } => "resolve_tool_confirmation",
         DaemonCommand::AckResult { .. } => "ack_result",
         DaemonCommand::PrepareUpdateRestart { .. } => "prepare_update_restart",
         DaemonCommand::CommitUpdateRestart { .. } => "commit_update_restart",

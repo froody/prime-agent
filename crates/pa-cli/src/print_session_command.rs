@@ -348,6 +348,8 @@ mod tests {
                     queued_steering_probe: None,
                     should_stop_after_turn: None,
                     image_model_router: None,
+                    decision_model_override: None,
+                    tool_confirmation_host: None,
                     steering_mode: None,
                     follow_up_mode: None,
                 },

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::abort::AbortSignal;
+pub use crate::types::{AfterModelCallFn, AfterModelCallFuture};
 use crate::types::{
     AfterToolCallContext, AfterToolCallResult, AgentEvent, AgentMessage, BeforeToolCallContext,
     BeforeToolCallResult, GetContinuationMessagesContext, Message, Model,
@@ -118,6 +119,7 @@ pub struct AgentLoopConfig {
     pub tool_progress: crate::types::ToolProgressCadence,
     pub before_tool_call: Option<BeforeToolCallFn>,
     pub after_tool_call: Option<AfterToolCallFn>,
+    pub after_model_call: Option<AfterModelCallFn>,
 }
 
 impl AgentLoopConfig {
@@ -146,6 +148,7 @@ impl AgentLoopConfig {
             tool_progress: crate::types::ToolProgressCadence::default(),
             before_tool_call: None,
             after_tool_call: None,
+            after_model_call: None,
         }
     }
 

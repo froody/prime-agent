@@ -10,6 +10,10 @@ pub mod stream;
 pub mod types;
 pub mod validation;
 
+pub use types::{
+    AfterModelCallAction, AfterModelCallContext, AfterModelCallFn, AfterModelCallFuture,
+};
+
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};

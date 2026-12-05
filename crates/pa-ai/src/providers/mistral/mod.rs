@@ -14,7 +14,7 @@ use crate::providers::simple_options::build_base_options;
 use crate::registry::Provider;
 use crate::types::{
     error_reason, AssistantMessage, Context, Model, ModelThinkingLevel, SimpleStreamOptions,
-    StopReason, StreamOptions, Usage,
+    SimpleToolChoice, StopReason, StreamOptions, Usage,
 };
 use crate::utils_inner::diagnostics::now_ms;
 use serde_json::{json, Value};
@@ -83,6 +83,17 @@ impl MistralToolChoice {
     }
 }
 
+impl From<&SimpleToolChoice> for MistralToolChoice {
+    fn from(choice: &SimpleToolChoice) -> Self {
+        match choice {
+            SimpleToolChoice::Auto => MistralToolChoice::Auto,
+            SimpleToolChoice::None => MistralToolChoice::None,
+            SimpleToolChoice::Required => MistralToolChoice::Required,
+            SimpleToolChoice::Tool { name } => MistralToolChoice::Tool { name: name.clone() },
+        }
+    }
+}
+
 /// Provider-specific request options.
 #[derive(Clone, Default)]
 pub struct MistralOptions {
@@ -94,9 +105,10 @@ pub struct MistralOptions {
 
 impl MistralOptions {
     pub fn from_base(base: StreamOptions) -> Self {
+        let tool_choice = base.tool_choice.as_ref().map(MistralToolChoice::from);
         Self {
             base,
-            tool_choice: None,
+            tool_choice,
             prompt_mode: None,
             reasoning_effort: None,
         }
@@ -200,18 +212,15 @@ pub fn stream_simple_mistral(
     };
     let should_use_reasoning = model.reasoning && reasoning.is_some();
 
-    let stream_options = MistralOptions {
-        base,
-        tool_choice: None,
-        prompt_mode: if should_use_reasoning && uses_prompt_mode_reasoning(model) {
-            Some(MistralPromptMode::Reasoning)
-        } else {
-            None
-        },
-        reasoning_effort: reasoning
-            .filter(|_| should_use_reasoning && uses_reasoning_effort(model))
-            .map(|level| map_reasoning_effort(model, level)),
+    let mut stream_options = MistralOptions::from_base(base);
+    stream_options.prompt_mode = if should_use_reasoning && uses_prompt_mode_reasoning(model) {
+        Some(MistralPromptMode::Reasoning)
+    } else {
+        None
     };
+    stream_options.reasoning_effort = reasoning
+        .filter(|_| should_use_reasoning && uses_reasoning_effort(model))
+        .map(|level| map_reasoning_effort(model, level));
     stream_mistral(model, context, Some(&stream_options))
 }
 

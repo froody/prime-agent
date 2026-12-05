@@ -462,6 +462,9 @@ struct SupervisorChildSessionsInner {
     semantic_edges: std::sync::Mutex<
         Option<std::sync::Arc<pa_core::session_engine::semantic_edges::SemanticEdgeRecorder>>,
     >,
+    /// Optional session-level `--decision-model` override propagated from the
+    /// parent's create payload into decision children and nested children.
+    decision_model_override: std::sync::Mutex<Option<String>>,
 }
 
 impl Drop for SupervisorChildSessionsInner {
@@ -674,6 +677,7 @@ impl SupervisorChildSessions {
                 delete_notifier: std::sync::Mutex::new(None),
                 child_update_sink: std::sync::Mutex::new(None),
                 semantic_edges: std::sync::Mutex::new(None),
+                decision_model_override: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -719,6 +723,16 @@ impl SupervisorChildSessions {
             .child_update_sink
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    pub(crate) fn set_decision_model_override(&self, value: Option<String>) {
+        *self
+            .inner
+            .decision_model_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
     }
 
     /// The worker started a parent turn: spawns admitted from here on hold
@@ -1307,6 +1321,13 @@ fn reconcile_child_active_session_id(record: &mut ChildRecord, summary: &Value) 
 }
 
 impl SupervisorChildSessionsInner {
+    pub(super) fn decision_model_override(&self) -> Option<String> {
+        self.decision_model_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Fire the settle hook off-thread (the settle sites run inside
     /// watcher tasks; the hook owns its own scheduling). The funnel marks
     /// the record settled and wakes the barrier only after the terminal

@@ -213,10 +213,12 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         // loader below it makes.
                         let selector_cwd = cwd.clone();
                         let selector_agent_dir = this.agent_dir.clone();
+                        let decision_model_override = this.decision_model_override();
                         let selector = tokio::task::spawn_blocking(move || {
-                            pa_core::session_engine::decision_api::decision_model_selector(
+                            pa_core::session_engine::decision_api::decision_model_selector_with_override(
                                 &selector_cwd,
                                 &selector_agent_dir,
+                                decision_model_override.as_deref(),
                             )
                         })
                         .await

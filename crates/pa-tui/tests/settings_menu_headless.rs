@@ -33,6 +33,10 @@ impl MockSupervisor {
     /// Serve one connection: the connection state carries the session's thinking levels for the
     /// Models tab's submenu rows.
     fn serve(self) {
+        self.serve_with_models(&[]);
+    }
+
+    fn serve_with_models(self, models: &[pa_types::ai::Model]) {
         let (stream, _) = self.listener.accept().expect("accept");
         serve_connection(stream, &[], |writer, Request { id, kind, .. }| {
             match kind {
@@ -75,6 +79,22 @@ impl MockSupervisor {
                                 "thinkingLevel": "low",
                                 "availableThinkingLevels": ["low", "high"],
                                 "isStreaming": false,
+                            },
+                        }),
+                    );
+                }
+                "get_model_catalog" => {
+                    write_json(
+                        writer,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "get_model_catalog",
+                            "success": true,
+                            "data": {
+                                "models": models,
+                                "configuredProviders": [],
+                                "recentModels": [],
                             },
                         }),
                     );
@@ -167,6 +187,12 @@ impl pa_tui::client_settings::ClientSettings for RecordingSettings {
     }
     fn image_model(&self) -> Option<String> {
         None
+    }
+    fn decision_model(&self) -> Option<String> {
+        None
+    }
+    fn set_decision_model(&self, model: Option<&str>) -> Result<()> {
+        self.record(&format!("decisionModel={}", model.unwrap_or("unset")))
     }
     fn enable_skill_commands(&self) -> bool {
         true
@@ -596,4 +622,106 @@ fn threshold_percentage_cycles_through_the_persistence_seam() {
     assert!(rows
         .iter()
         .any(|row| row.contains("Auto-compact threshold (%)") && row.contains("100")));
+}
+
+#[test]
+fn decision_model_submenu_persists_selection_via_client_settings() {
+    let settings = Arc::new(RecordingSettings::default());
+    let mut steps = open_settings();
+    // Switch to Models tab, filter to Decision model, open submenu, select systemone/decide-v1.
+    steps.push(HeadlessStep::Key(key(KeyCode::Char('2'))));
+    steps.push(HeadlessStep::WaitRender {
+        needle: "Decision model".into(),
+        timeout_ms: 5000,
+    });
+    for ch in "decision".chars() {
+        steps.push(HeadlessStep::Key(key(KeyCode::Char(ch))));
+    }
+    steps.push(HeadlessStep::WaitRender {
+        needle: "› Decision model".into(),
+        timeout_ms: 5000,
+    });
+    steps.push(HeadlessStep::Key(key(KeyCode::Enter)));
+    steps.push(HeadlessStep::WaitRender {
+        needle: "› (unset)".into(),
+        timeout_ms: 5000,
+    });
+    steps.push(HeadlessStep::Key(key(KeyCode::Up)));
+    steps.push(HeadlessStep::Key(key(KeyCode::Up)));
+    steps.push(HeadlessStep::Key(key(KeyCode::Enter)));
+    steps.push(HeadlessStep::WaitRender {
+        needle: "systemone/decide-v1".into(),
+        timeout_ms: 5000,
+    });
+
+    let catalog = vec![
+        pa_types::ai::Model {
+            id: "gpt-5".into(),
+            name: "GPT-5".into(),
+            api: "openai-responses".into(),
+            provider: "openai".into(),
+            base_url: "https://example.invalid".into(),
+            reasoning: false,
+            thinking_level_map: None,
+            input: vec![pa_types::ai::ModelInput::Text],
+            cost: pa_types::ai::ModelCost {
+                input: pa_types::JsNumber(0.0),
+                output: pa_types::JsNumber(0.0),
+                cache_read: pa_types::JsNumber(0.0),
+                cache_write: pa_types::JsNumber(0.0),
+            },
+            context_window: 128_000,
+            max_tokens: 4096,
+            max_tokens_explicit: false,
+            featured: None,
+            serving: None,
+            headers: None,
+            compat: None,
+        },
+        pa_types::ai::Model {
+            id: "decide-v1".into(),
+            name: "Decide v1".into(),
+            api: "systemone".into(),
+            provider: "systemone".into(),
+            base_url: "https://example.invalid".into(),
+            reasoning: false,
+            thinking_level_map: None,
+            input: vec![pa_types::ai::ModelInput::Text],
+            cost: pa_types::ai::ModelCost {
+                input: pa_types::JsNumber(0.0),
+                output: pa_types::JsNumber(0.0),
+                cache_read: pa_types::JsNumber(0.0),
+                cache_write: pa_types::JsNumber(0.0),
+            },
+            context_window: 128_000,
+            max_tokens: 4096,
+            max_tokens_explicit: false,
+            featured: None,
+            serving: None,
+            headers: None,
+            compat: None,
+        },
+    ];
+    let outcome = run_headless(
+        HeadlessPlan {
+            steps,
+            width: 100,
+            height: 30,
+        },
+        |socket| InteractiveOptions {
+            client_settings: Some(settings.clone()),
+            model_catalog: catalog.clone(),
+            ..options(socket)
+        },
+        |socket| {
+            let supervisor = MockSupervisor::bind(socket);
+            let models = catalog.clone();
+            move || supervisor.serve_with_models(&models)
+        },
+    );
+    assert_eq!(settings.log(), vec!["decisionModel=systemone/decide-v1"]);
+    let rows = frame_with(&outcome.frames, "systemone/decide-v1");
+    assert!(rows
+        .iter()
+        .any(|row| row.contains("Decision model") && row.contains("systemone/decide-v1")));
 }

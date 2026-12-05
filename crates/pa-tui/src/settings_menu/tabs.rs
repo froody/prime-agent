@@ -34,6 +34,7 @@ const TAB_LAYOUT: &[TabLayout] = &[
             "default-service-tier",
             "long-cache-retention",
             "prompt-cache-keepalive",
+            "decision-model",
         ],
     },
     TabLayout {

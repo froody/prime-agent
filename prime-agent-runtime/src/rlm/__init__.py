@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import sys
 import types
 from collections.abc import Mapping, Sequence
@@ -917,6 +918,96 @@ async def rename(new_name: str, *, session_id: str | RLMSpawnHandle | RLMSubagen
     return name
 
 
+async def decide(
+    state: dict[str, Any],
+    actions: dict[str, str] | None = None,
+    *,
+    questions: dict[str, dict[str, Any]] | None = None,
+    instructions: str | None = None,
+    images: Sequence[str] | None = None,
+    min_confidence: float | None = None,
+) -> dict[str, Any]:
+    """Ask the configured decision model (System 1) for a structured decision.
+
+    Supports two mutually exclusive modes:
+    - Simple single-action mode: pass ``actions`` mapping non-empty action names
+      to descriptions (with optional ``instructions``).
+    - Batched multi-question mode: pass ``questions`` mapping non-empty question
+      names to question spec dicts (for example ``choice``, ``noul``, ``score``).
+
+    Optional ``images`` is a sequence of data-URL strings (empty sequences are
+    omitted from the request payload). Optional ``min_confidence`` is a finite
+    number in ``[0.0, 1.0]``.
+    """
+    if not isinstance(state, dict):
+        raise TypeError(f"state must be a dict, got {type(state).__name__}")
+
+    if (actions is None) == (questions is None):
+        raise ValueError("exactly one of actions or questions must be provided")
+
+    payload: dict[str, Any] = {"state": state}
+
+    if actions is not None:
+        if not isinstance(actions, dict):
+            raise TypeError(f"actions must be a dict, got {type(actions).__name__}")
+        if not actions:
+            raise ValueError("actions must not be empty")
+        for key, value in actions.items():
+            if not isinstance(key, str):
+                raise TypeError(f"actions keys must be str, got {type(key).__name__}")
+            if not key.strip():
+                raise ValueError("actions keys must be non-empty strings")
+            if not isinstance(value, str):
+                raise TypeError(f"actions values must be str, got {type(value).__name__}")
+        payload["actions"] = dict(actions)
+    else:
+        assert questions is not None
+        if not isinstance(questions, dict):
+            raise TypeError(f"questions must be a dict, got {type(questions).__name__}")
+        if not questions:
+            raise ValueError("questions must not be empty")
+        for key, spec in questions.items():
+            if not isinstance(key, str):
+                raise TypeError(f"questions keys must be str, got {type(key).__name__}")
+            if not key.strip():
+                raise ValueError("questions keys must be non-empty strings")
+            if not isinstance(spec, dict):
+                raise TypeError(f"questions specs must be dict, got {type(spec).__name__}")
+        payload["questions"] = dict(questions)
+
+    if instructions is not None:
+        if not isinstance(instructions, str):
+            raise TypeError(f"instructions must be a str or None, got {type(instructions).__name__}")
+        payload["instructions"] = instructions
+
+    if images is not None:
+        if isinstance(images, (str, bytes, bytearray)) or not isinstance(images, Sequence):
+            raise TypeError(f"images must be a sequence of str, got {type(images).__name__}")
+        image_list: list[str] = []
+        for item in images:
+            if not isinstance(item, str):
+                raise TypeError(f"images entries must be str, got {type(item).__name__}")
+            image_list.append(item)
+        if image_list:
+            payload["images"] = image_list
+
+    if min_confidence is not None:
+        if isinstance(min_confidence, bool) or not isinstance(min_confidence, (int, float)):
+            raise TypeError(
+                f"min_confidence must be a finite number in [0.0, 1.0], got {type(min_confidence).__name__}"
+            )
+        if not math.isfinite(min_confidence) or not (0.0 <= min_confidence <= 1.0):
+            raise ValueError(
+                f"min_confidence must be a finite number in [0.0, 1.0], got {min_confidence!r}"
+            )
+        payload["min_confidence"] = float(min_confidence)
+
+    result = await host_request("rlm.decide", payload)
+    if not isinstance(result, dict):
+        raise RuntimeError("rlm.decide returned an invalid response")
+    return result
+
+
 class _HarnessProxy:
     """Resolve the harness state against the current environment on every access.
 
@@ -1218,6 +1309,25 @@ class _RLMNamespace:
     ) -> list[RLMSpawnHandle]:
         return await spawn_many(specs, max_concurrency=max_concurrency)
 
+    async def decide(
+        self,
+        state: dict[str, Any],
+        actions: dict[str, str] | None = None,
+        *,
+        questions: dict[str, dict[str, Any]] | None = None,
+        instructions: str | None = None,
+        images: Sequence[str] | None = None,
+        min_confidence: float | None = None,
+    ) -> dict[str, Any]:
+        return await decide(
+            state,
+            actions,
+            questions=questions,
+            instructions=instructions,
+            images=images,
+            min_confidence=min_confidence,
+        )
+
     async def end_turn(self) -> dict[str, Any]:
         return await end_turn()
 
@@ -1234,6 +1344,8 @@ class _RLMNamespace:
             raise AttributeError(_RENAMED_RUN_MESSAGE)
         raise AttributeError(f"'rlm' object has no attribute {name!r}")
 
+
+_RLMNamespace.decide.__doc__ = decide.__doc__
 
 rlm = _RLMNamespace()
 harness = _harness_state
@@ -1269,6 +1381,7 @@ __all__ = [
     "RefinementEvent",
     "bash",
     "board",
+    "decide",
     "delete_subagent",
     "emit",
     "end_turn",

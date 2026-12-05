@@ -321,6 +321,14 @@ impl ClientSettings for CliClientSettings {
     fn image_model(&self) -> Option<String> {
         self.manager().get_image_model()
     }
+
+    fn decision_model(&self) -> Option<String> {
+        self.manager().get_decision_model()
+    }
+
+    fn set_decision_model(&self, model: Option<&str>) -> Result<()> {
+        self.manager().set_decision_model(model)
+    }
     setting!(
         enable_skill_commands,
         set_enable_skill_commands,

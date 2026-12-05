@@ -129,6 +129,12 @@ pub struct SessionEngineConfig {
     /// The kernel's `rlm_heartbeat.*` host requests write and read this
     /// embedding-owned store instead of the engine-private `cron-jobs.json`.
     pub cron_store: Option<super::runtime_wiring::KernelCronWiring>,
+    /// Session-level override for `decisionModel` (e.g. CLI `--decision-model`).
+    /// Takes precedence over `settings.json` `decisionModel` when `Some`.
+    pub decision_model_override: Option<String>,
+    /// Interactive confirmation host for `tool_risk_gate`. When `None`, defaults
+    /// to [`super::interventions::HeadlessToolConfirmationHost`] (fail-closed).
+    pub tool_confirmation_host: Option<Arc<dyn super::interventions::ToolConfirmationHost>>,
     /// The image-model routing host seam: the headless surfaces install
     /// theirs; the daemon worker stays `None` (its dispatch owns routing).
     pub image_model_router: Option<super::image_model_routing::ImageModelRouter>,
@@ -185,6 +191,7 @@ pub struct SessionEngine {
     /// loops the graph and keeps a dropped session's kernel process alive
     /// until the process exits.
     pub(crate) provisioner: std::sync::Arc<crate::kernel::provisioner::IpythonKernelProvisioner>,
+    sticky_model_router: std::sync::Arc<super::interventions::model_router::StickyModelRouter>,
 }
 
 /// Everything the session's system prompt is built from except the
@@ -364,6 +371,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let refinement_settings = settings.reopen();
     let cache_retention_settings = settings.reopen();
     let keepalive_settings = settings.reopen();
+    let intervention_settings = std::sync::Arc::new(std::sync::Mutex::new(settings.reopen()));
     let service_tier_preference = settings.get_default_service_tier();
     // Captured before `settings` moves into the resource loader: the
     // compaction budget and the auto-refine gates.
@@ -479,6 +487,32 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // The registration takes the shared manager: the inventory handlers
     // serve live views per request.
     crate::mcp::McpManager::register_host_handlers(&mcp_manager, &mut handlers);
+    super::decision_api::host::register_decide_host_handler(
+        &mut handlers,
+        config.cwd.clone(),
+        config.agent_dir.clone(),
+        config.decision_model_override.clone(),
+        session_id.clone(),
+        std::sync::Arc::clone(&wiring.usage_store),
+        std::sync::Arc::clone(&session_counters),
+    );
+    let intervention_runner =
+        std::sync::Arc::new(super::interventions::DecisionInterventionRunner::new(
+            intervention_settings,
+            config.agent_dir.clone(),
+            config.decision_model_override.clone(),
+            session_id.clone(),
+            std::sync::Arc::clone(&wiring.usage_store),
+            std::sync::Arc::clone(&session_counters),
+        ));
+    let sticky_model_router =
+        std::sync::Arc::new(super::interventions::model_router::StickyModelRouter::new(
+            std::sync::Arc::clone(&intervention_runner),
+        ));
+    let tool_confirmation_host: std::sync::Arc<dyn super::interventions::ToolConfirmationHost> =
+        config.tool_confirmation_host.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(super::interventions::HeadlessToolConfirmationHost)
+        });
     let turn_boundary = Arc::new(super::turn_boundary::TurnBoundaryRequests::new());
     let _ = turn_boundary
         .refinement_settings
@@ -932,16 +966,30 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             std::sync::Arc::clone(&request_timing_wiring),
             sol.wrap_transform_context(super::request_timing::pass_through_transform()),
         )),
-        // SoL Evidence-Preserving Reducer + Action Fusion counting, then
-        // Chisle tool-output compression over what they left.
-        // On-demand project context last, so compression never elides it.
+        before_tool_call: Some(super::interventions::tool_risk_gate::hook(
+            std::sync::Arc::clone(&intervention_runner),
+            tool_confirmation_host,
+        )),
+        // Prompt-injection guard innermost (on raw tool output), then SoL
+        // Evidence-Preserving Reducer + Action Fusion counting, then Chisle
+        // tool-output compression over what they left, and on-demand project
+        // context last so compression never elides it.
         after_tool_call: {
-            let inner = chisle.wrap_after_tool_call(sol.after_tool_call());
+            let guarded = super::interventions::chain_after_tool_call(
+                Some(super::interventions::injection_guard::hook(
+                    std::sync::Arc::clone(&intervention_runner),
+                )),
+                sol.after_tool_call(),
+            );
+            let inner = chisle.wrap_after_tool_call(guarded);
             match &resources.context_search {
                 Some(search) => Some(search.wrap_after_tool_call(inner)),
                 None => inner,
             }
         },
+        after_model_call: Some(super::interventions::steering_critic::hook(
+            std::sync::Arc::clone(&intervention_runner),
+        )),
         should_stop_after_turn: {
             let steering = config.queued_steering_probe.take();
             let boundary = config.should_stop_after_turn.take();
@@ -1176,23 +1224,15 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         rlm_progress_notes: Arc::clone(&wiring.rlm.notes),
         rlm_bridge: wiring.rlm,
         provisioner,
+        sticky_model_router,
     })
 }
 
 impl SessionEngine {
-    /// After a model switch, the `model.info` handler, the usage
-    /// estimate's context window, and the system prompt follow the model
-    /// the session now runs. The agent loop reads the prompt when a run
-    /// starts, so a run in flight keeps its prompt and the next run reads
-    /// the new one. Model-prompt map errors were reported at creation.
-    pub async fn update_model_facts(&self, model: &pa_types::ai::Model) {
-        let model_info = super::turn_boundary::ModelInfo {
-            id: model.id.clone(),
-            provider: model.provider.clone(),
-            input: model.input.clone(),
-        };
-        let (system_prompt, _) = self.system_prompt_inputs.build(&model_info);
-        self.session.agent().set_system_prompt(system_prompt).await;
+    /// Subagent reasoning effort cap for sessions spawned under this engine (`--subagent-effort`).
+    pub subagent_effort: Option<crate::settings::ThinkingLevelSetting>,
+    /// Optional session-scoped override for `decisionModel` (`--decision-model`).
+    pub decision_model: Option<String>,
         super::turn_boundary::TurnBoundaryRequests::rebind_model_facts(
             &self.turn_boundary,
             model_info,

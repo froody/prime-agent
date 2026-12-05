@@ -193,6 +193,7 @@ impl AgentSessionEngine {
             refine_idle_notify: std::sync::Mutex::new(None),
             refine_spawn_lock: tokio::sync::Mutex::new(()),
             usage_store: std::sync::Mutex::new(None),
+            tool_confirmation_host: std::sync::Mutex::new(None),
             quota_park: std::sync::Arc::new(std::sync::Mutex::new(None)),
             quota_parked_this_run: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             autonomous_driver,
@@ -326,6 +327,28 @@ impl AgentSessionEngine {
         store: std::sync::Arc<dyn pa_core::session_engine::usage_store::UsageStore>,
     ) {
         *self.usage_store.lock().expect("usage store lock") = Some(store);
+    }
+
+    /// Install the worker's interactive tool-confirmation host (wired into
+    /// top-level sessions only; subagents fail closed via `HeadlessToolConfirmationHost`).
+    pub(crate) fn set_tool_confirmation_host(
+        &self,
+        host: std::sync::Arc<super::tool_confirmation::DaemonToolConfirmationHost>,
+    ) {
+        *self
+            .tool_confirmation_host
+            .lock()
+            .expect("tool confirmation host lock") = Some(host);
+    }
+
+    /// Return the installed interactive tool-confirmation host, if any.
+    pub(crate) fn tool_confirmation_host(
+        &self,
+    ) -> Option<std::sync::Arc<super::tool_confirmation::DaemonToolConfirmationHost>> {
+        self.tool_confirmation_host
+            .lock()
+            .expect("tool confirmation host lock")
+            .clone()
     }
 
     /// Installs the worker's accepted-note announcer, threaded into every
@@ -1328,6 +1351,23 @@ impl AgentSessionEngine {
                 wiring.binding = self.kernel_cron_binding().or(wiring.binding);
                 wiring
             }),
+            decision_model_override: create_resources
+                .decision_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            tool_confirmation_host: if self.rlm_depth.load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                self.tool_confirmation_host().map(|host| {
+                    host as std::sync::Arc<
+                        dyn pa_core::session_engine::interventions::ToolConfirmationHost,
+                    >
+                })
+            } else {
+                None
+            },
         })
         .await
         .inspect(|engine| {

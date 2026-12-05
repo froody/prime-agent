@@ -270,45 +270,7 @@ impl Supervisor {
         if let Some(thinking) = model_selection.thinking {
             durable_rest.insert("thinking".to_string(), json!(thinking.wire_name()));
         }
-        // RLM recursion identity, the session flags, and the create-time scope (`models`)
-        // ride the durable create command so a respawned worker replays the same session.
-        for key in [
-            "rlmDepth",
-            "rlmMaxDepth",
-            "parentSessionPath",
-            // The `--no-session` tree's shared ephemeral board path: a
-            // dropped key respawns daemon children onto their own fresh
-            // board instead of the tree's shared one.
-            "boardPath",
-            "models",
-            // The scripted-parent verification seam: a dropped key leaves
-            // spawned children scriptless.
-            "childScript",
-            // The decision-child flag (`rlm.spawn kind="decision"`): a
-            // dropped key respawns the decision child as a regular agent
-            // session.
-            "decisionChild",
-            // The semantic-edge spawn anchor rides the durable create so a
-            // respawned child keeps its provenance (its ledger
-            // re-registers idempotently either way).
-            "spawnedByRequestId",
-            "sessionId",
-            "systemPrompt",
-            "appendSystemPrompt",
-            // The session's explicit delegation effort: a dropped key
-            // respawns the child without its prompt layer.
-            "subagentEffort",
-            "skills",
-            "noSkills",
-            "noContextFiles",
-            "promptTemplates",
-            "autonomous",
-            "executionMode",
-        ] {
-            if let Some(value) = config_object.and_then(|config| config.get(key)) {
-                durable_rest.insert(key.to_string(), value.clone());
-            }
-        }
+        copy_durable_create_config_keys(config_object, &mut durable_rest);
         // The session's pane identity (the allowlisted client env) rides
         // the durable create command so the worker's `create` payload
         // carries it and a respawn replays it.
@@ -1093,6 +1055,50 @@ impl crate::update_stop::WorkerStopTransport for std::sync::Arc<Supervisor> {
     }
 }
 
+/// Copy the allowlisted create-time session flags into `durable_rest` so a
+/// respawned or adopted worker replays the same session configuration.
+fn copy_durable_create_config_keys(
+    config_object: Option<&serde_json::Map<String, Value>>,
+    durable_rest: &mut serde_json::Map<String, Value>,
+) {
+    // RLM recursion identity, the session flags, and the create-time scope (`models`)
+    // ride the durable create command so a respawned worker replays the same session.
+    for key in [
+        "rlmDepth",
+        "rlmMaxDepth",
+        "parentSessionPath",
+        "boardPath",
+        "subagentEffort",
+        // The scripted-parent verification seam: a dropped key leaves
+        // spawned children scriptless.
+        "childScript",
+        // The decision-child flag (`rlm.spawn kind="decision"`): a
+        // dropped key respawns the decision child as a regular agent
+        // session.
+        "decisionChild",
+        // The session-level `--decision-model` override: a dropped key
+        // silently reverts a respawned worker to settings.json.
+        "decisionModel",
+        // The semantic-edge spawn anchor rides the durable create so a
+        // respawned child keeps its provenance (its ledger
+        // re-registers idempotently either way).
+        "spawnedByRequestId",
+        "sessionId",
+        "systemPrompt",
+        "appendSystemPrompt",
+        "skills",
+        "noSkills",
+        "noContextFiles",
+        "promptTemplates",
+        "autonomous",
+        "executionMode",
+    ] {
+        if let Some(value) = config_object.and_then(|config| config.get(key)) {
+            durable_rest.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
 /// How often the graceful-stop exit wait polls worker process liveness.
 const WORKER_EXIT_POLL: Duration = Duration::from_millis(250);
 
@@ -1250,5 +1256,22 @@ mod tests {
         );
         supervisor.reap_dead_worker_orphans(&resident).await;
         assert_eq!(std::fs::read(orphan_path).unwrap(), b"");
+    }
+
+    #[test]
+    fn durable_create_config_preserves_decision_model_and_drops_unknown_keys() {
+        let config = json!({
+            "decisionModel": "openai/gpt-4.1-mini",
+            "decisionChild": true,
+            "unknownTransientKey": "drop-me",
+        });
+        let mut durable_rest = serde_json::Map::new();
+        copy_durable_create_config_keys(config.as_object(), &mut durable_rest);
+        assert_eq!(
+            durable_rest.get("decisionModel"),
+            Some(&json!("openai/gpt-4.1-mini"))
+        );
+        assert_eq!(durable_rest.get("decisionChild"), Some(&json!(true)));
+        assert_eq!(durable_rest.get("unknownTransientKey"), None);
     }
 }

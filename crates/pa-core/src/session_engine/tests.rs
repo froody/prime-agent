@@ -1789,6 +1789,15 @@ async fn a_resolved_model_bill_survives_its_callers_cancellation() {
                 result
             })
         }
+        fn append_custom_entry(
+            &self,
+            session_id: String,
+            custom_type: String,
+            data: serde_json::Value,
+        ) -> usage_store::UsageStoreFuture<'_, std::io::Result<()>> {
+            self.inner
+                .append_custom_entry(session_id, custom_type, data)
+        }
         fn observe_billed_rows(
             &self,
             sink: crate::session::billed_row::BilledRowSink,

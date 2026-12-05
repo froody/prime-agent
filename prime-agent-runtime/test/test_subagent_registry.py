@@ -901,3 +901,225 @@ class RlmSpawnManyTest(unittest.TestCase):
 
         observed = asyncio.run(scenario())
         self.assertEqual(observed, ["worker-0", "worker-1"])
+
+
+class RlmDecideTest(unittest.TestCase):
+    def test_decide_simple_actions_mode_defaults_and_optional_fields(self) -> None:
+        actions = {"left": "ball to the left", "right": "ball to the right"}
+        decision = {
+            "choice": "right",
+            "confidence": 0.92,
+            "probabilities": {"left": 0.08, "right": 0.92},
+        }
+        host_request = AsyncMock(return_value=decision)
+
+        with patch.object(rlm_module, "host_request", host_request):
+            result = asyncio.run(rlm_module.rlm.decide({"goal": "catch"}, actions))
+
+        self.assertEqual(result, decision)
+        host_request.assert_awaited_once_with(
+            "rlm.decide",
+            {"state": {"goal": "catch"}, "actions": actions},
+        )
+
+        host_request.reset_mock()
+        images = ("data:image/png;base64,AAAA",)
+        with patch.object(rlm_module, "host_request", host_request):
+            result = asyncio.run(
+                rlm_module.rlm.decide(
+                    {"goal": "catch"},
+                    actions,
+                    instructions="Pick the safest move.",
+                    images=images,
+                    min_confidence=0.8,
+                )
+            )
+
+        self.assertEqual(result, decision)
+        host_request.assert_awaited_once_with(
+            "rlm.decide",
+            {
+                "state": {"goal": "catch"},
+                "actions": actions,
+                "instructions": "Pick the safest move.",
+                "images": ["data:image/png;base64,AAAA"],
+                "min_confidence": 0.8,
+            },
+        )
+
+        host_request.reset_mock()
+        with patch.object(rlm_module, "host_request", host_request):
+            asyncio.run(
+                rlm_module.rlm.decide(
+                    {"goal": "catch"},
+                    actions,
+                    images=[],
+                    min_confidence=1,
+                )
+            )
+
+        host_request.assert_awaited_once_with(
+            "rlm.decide",
+            {
+                "state": {"goal": "catch"},
+                "actions": actions,
+                "min_confidence": 1.0,
+            },
+        )
+
+    def test_decide_batched_questions_mode(self) -> None:
+        questions = {
+            "action": {
+                "type": "choice",
+                "criteria": {"left": "move left", "right": "move right"},
+            },
+            "is_safe": {
+                "type": "noul",
+                "criteria": "no obstacle ahead",
+            },
+            "score": {
+                "type": "score",
+                "criteria": "board advantage",
+            },
+        }
+        reply = {
+            "answers": {
+                "action": {"choice": "left", "confidence": 0.88},
+                "is_safe": {"value": True, "confidence": 0.95},
+                "score": {"value": 0.72},
+            }
+        }
+        host_request = AsyncMock(return_value=reply)
+
+        with patch.object(rlm_module, "host_request", host_request):
+            result = asyncio.run(
+                rlm_module.rlm.decide(
+                    {"tick": 42},
+                    questions=questions,
+                    images=["data:image/jpeg;base64,BBBB"],
+                    min_confidence=0.6,
+                )
+            )
+
+        self.assertEqual(result, reply)
+        host_request.assert_awaited_once_with(
+            "rlm.decide",
+            {
+                "state": {"tick": 42},
+                "questions": questions,
+                "images": ["data:image/jpeg;base64,BBBB"],
+                "min_confidence": 0.6,
+            },
+        )
+        self.assertIn("decide", rlm_module.__all__)
+        self.assertEqual(
+            inspect.signature(rlm_module.rlm.decide),
+            inspect.signature(rlm_module.decide),
+        )
+
+    def test_decide_validates_arguments(self) -> None:
+        host_request = AsyncMock()
+        actions = {"left": "go left"}
+        questions = {"action": {"type": "choice", "criteria": actions}}
+
+        with patch.object(rlm_module, "host_request", host_request):
+            # Non-dict state
+            for bad_state in ("not-a-dict", ["a"], 123, None):
+                with self.assertRaisesRegex(TypeError, "state must be a dict"):
+                    asyncio.run(rlm_module.rlm.decide(bad_state, actions))  # type: ignore[arg-type]
+
+            # Neither or both actions & questions
+            with self.assertRaisesRegex(ValueError, "exactly one of actions or questions"):
+                asyncio.run(rlm_module.rlm.decide({"x": 1}))
+            with self.assertRaisesRegex(ValueError, "exactly one of actions or questions"):
+                asyncio.run(rlm_module.rlm.decide({"x": 1}, actions, questions=questions))
+
+            # Invalid actions
+            with self.assertRaisesRegex(TypeError, "actions must be a dict"):
+                asyncio.run(rlm_module.rlm.decide({}, ["left"]))  # type: ignore[arg-type]
+            with self.assertRaisesRegex(ValueError, "actions must not be empty"):
+                asyncio.run(rlm_module.rlm.decide({}, {}))
+            with self.assertRaisesRegex(ValueError, "actions keys must be non-empty"):
+                asyncio.run(rlm_module.rlm.decide({}, {"": "empty"}))
+            with self.assertRaisesRegex(ValueError, "actions keys must be non-empty"):
+                asyncio.run(rlm_module.rlm.decide({}, {"   ": "blank"}))
+            with self.assertRaisesRegex(TypeError, "actions keys must be str"):
+                asyncio.run(rlm_module.rlm.decide({}, {1: "one"}))  # type: ignore[dict-item]
+            with self.assertRaisesRegex(TypeError, "actions values must be str"):
+                asyncio.run(rlm_module.rlm.decide({}, {"left": 123}))  # type: ignore[dict-item]
+
+            # Invalid questions
+            with self.assertRaisesRegex(TypeError, "questions must be a dict"):
+                asyncio.run(rlm_module.rlm.decide({}, questions=["action"]))  # type: ignore[arg-type]
+            with self.assertRaisesRegex(ValueError, "questions must not be empty"):
+                asyncio.run(rlm_module.rlm.decide({}, questions={}))
+            with self.assertRaisesRegex(ValueError, "questions keys must be non-empty"):
+                asyncio.run(rlm_module.rlm.decide({}, questions={"": {"type": "noul"}}))
+            with self.assertRaisesRegex(TypeError, "questions keys must be str"):
+                asyncio.run(rlm_module.rlm.decide({}, questions={1: {"type": "noul"}}))  # type: ignore[dict-item]
+            with self.assertRaisesRegex(TypeError, "questions specs must be dict"):
+                asyncio.run(rlm_module.rlm.decide({}, questions={"action": "choice"}))  # type: ignore[dict-item]
+
+            # Invalid instructions
+            with self.assertRaisesRegex(TypeError, "instructions must be a str"):
+                asyncio.run(rlm_module.rlm.decide({}, actions, instructions=123))  # type: ignore[arg-type]
+
+            # Invalid images (bare str/bytes, non-sequence, non-str entry)
+            for bad_images in ("data:image/png;base64,AAA", "", b"bytes", bytearray(b"b"), 42, {"img": "x"}):
+                with self.assertRaisesRegex(TypeError, "images must be a sequence of str"):
+                    asyncio.run(rlm_module.rlm.decide({}, actions, images=bad_images))  # type: ignore[arg-type]
+            with self.assertRaisesRegex(TypeError, "images entries must be str"):
+                asyncio.run(rlm_module.rlm.decide({}, actions, images=["ok", 123]))  # type: ignore[list-item]
+
+            # Invalid min_confidence
+            for bad_type in (True, False, "0.5"):
+                with self.assertRaisesRegex(TypeError, "min_confidence"):
+                    asyncio.run(rlm_module.rlm.decide({}, actions, min_confidence=bad_type))  # type: ignore[arg-type]
+            for bad_val in (-0.01, 1.01, float("nan"), float("inf"), float("-inf")):
+                with self.assertRaisesRegex(ValueError, "min_confidence"):
+                    asyncio.run(rlm_module.rlm.decide({}, actions, min_confidence=bad_val))
+
+        host_request.assert_not_awaited()
+
+    def test_decide_batched_questions_supports_top_level_instructions_and_direct_export(self) -> None:
+        questions = {"is_safe": {"type": "noul", "criteria": "safe to proceed"}}
+        reply = {"answers": {"is_safe": {"value": True}}}
+        host_request = AsyncMock(return_value=reply)
+
+        with patch.object(rlm_module, "host_request", host_request):
+            result = asyncio.run(
+                rlm_module.decide(
+                    {"step": 1},
+                    questions=questions,
+                    instructions="Be conservative.",
+                    images=(),
+                )
+            )
+
+        self.assertEqual(result, reply)
+        host_request.assert_awaited_once_with(
+            "rlm.decide",
+            {
+                "state": {"step": 1},
+                "questions": questions,
+                "instructions": "Be conservative.",
+            },
+        )
+
+    def test_decide_propagates_host_errors_and_invalid_response(self) -> None:
+        repl = importlib.import_module("rlm.repl")
+        actions = {"left": "go left", "right": "go right"}
+        host = AsyncMock(return_value={"status": "error", "error": "decisionModel is not set in settings.json."})
+
+        with patch.object(repl, "host_request", host):
+            with self.assertRaisesRegex(RuntimeError, "decisionModel is not set"):
+                asyncio.run(rlm_module.rlm.decide({"goal": "catch"}, actions))
+
+        host.assert_awaited_once_with(
+            {"state": {"goal": "catch"}, "actions": actions, "type": "rlm.decide"}
+        )
+
+        bad_host = AsyncMock(return_value="not-a-dict")
+        with patch.object(rlm_module, "host_request", bad_host):
+            with self.assertRaisesRegex(RuntimeError, "invalid response"):
+                asyncio.run(rlm_module.rlm.decide({"goal": "catch"}, actions))

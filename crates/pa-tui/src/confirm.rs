@@ -19,27 +19,61 @@ pub enum ConfirmAction {
     None,
 }
 
+/// One selectable option in a [`ConfirmPanel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmOption {
+    /// Machine-readable value returned by [`ConfirmAction::Select`].
+    pub value: String,
+    /// Human-readable label rendered in the option row.
+    pub label: String,
+}
+
+impl ConfirmOption {
+    /// Build an option carrying a separate selection value and display label.
+    #[must_use]
+    pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+        }
+    }
+}
+
 /// A pending confirm. Owns the editor dock while open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmPanel {
     title: String,
     message: Vec<String>,
-    options: Vec<String>,
+    options: Vec<ConfirmOption>,
     selected: usize,
 }
 
 impl ConfirmPanel {
     /// The Yes/No confirm of a pending question (`title`, `message`).
+    #[must_use]
     pub fn yes_no(title: &str, message: &str) -> Self {
+        Self::with_options(
+            title,
+            message,
+            vec![
+                ConfirmOption::new("Yes", "Yes"),
+                ConfirmOption::new("No", "No"),
+            ],
+        )
+    }
+
+    /// A multi-option confirm panel (`title`, `body`, `options`).
+    #[must_use]
+    pub fn with_options(title: &str, body: &str, options: Vec<ConfirmOption>) -> Self {
         ConfirmPanel {
             title: title.to_string(),
-            message: message
+            message: body
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
                 .map(str::to_string)
                 .collect(),
-            options: vec!["Yes".to_string(), "No".to_string()],
+            options,
             selected: 0,
         }
     }
@@ -63,7 +97,10 @@ impl ConfirmPanel {
         }
         if kb.matches(id, "tui.select.confirm") {
             return ConfirmAction::Select(
-                self.options.get(self.selected).cloned().unwrap_or_default(),
+                self.options
+                    .get(self.selected)
+                    .map(|option| option.value.clone())
+                    .unwrap_or_default(),
             );
         }
         ConfirmAction::None
@@ -87,7 +124,7 @@ impl ConfirmPanel {
             lines.push(menu_row(
                 theme,
                 width,
-                vec![crate::Span::raw(option.clone())],
+                vec![crate::Span::raw(option.label.clone())],
                 &[],
                 index == self.selected,
             ));
@@ -167,5 +204,44 @@ mod tests {
         assert!(text
             .iter()
             .any(|row| row.contains("↑/↓ navigate · Enter select · Esc close")));
+    }
+
+    #[test]
+    fn with_options_navigates_three_choices_and_returns_machine_values() {
+        let mut panel = ConfirmPanel::with_options(
+            "Confirm tool: bash",
+            "rm -rf /tmp/demo
+Risk: destructive command",
+            vec![
+                ConfirmOption::new("approve_once", "Approve once"),
+                ConfirmOption::new("approve_session", "Approve for session"),
+                ConfirmOption::new("deny", "Deny"),
+            ],
+        );
+        assert_eq!(
+            panel.handle_key(&kb(), "enter"),
+            ConfirmAction::Select("approve_once".to_string())
+        );
+        assert_eq!(panel.handle_key(&kb(), "down"), ConfirmAction::None);
+        assert_eq!(
+            panel.handle_key(&kb(), "enter"),
+            ConfirmAction::Select("approve_session".to_string())
+        );
+        assert_eq!(panel.handle_key(&kb(), "down"), ConfirmAction::None);
+        assert_eq!(
+            panel.handle_key(&kb(), "enter"),
+            ConfirmAction::Select("deny".to_string())
+        );
+        let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let rendered: Vec<String> = panel
+            .render(&theme, 80, &kb())
+            .into_iter()
+            .map(|line| line.into_iter().map(|span| span.content).collect())
+            .collect();
+        assert!(rendered.iter().any(|row| row.contains("Approve once")));
+        assert!(rendered
+            .iter()
+            .any(|row| row.contains("Approve for session")));
+        assert!(rendered.iter().any(|row| row.contains("› Deny")));
     }
 }

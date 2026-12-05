@@ -63,6 +63,24 @@ impl DecisionEngine {
         active_session_id: String,
         worker_token: String,
     ) -> Self {
+        Self::new_with_override(cwd, agent_dir, link, active_session_id, worker_token, None)
+    }
+
+    /// Construct a decision engine with an optional session-level
+    /// `decisionModel` override (taking precedence over `settings.json`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the engine runtime cannot start.
+    #[must_use]
+    pub fn new_with_override(
+        cwd: &Path,
+        agent_dir: &Path,
+        link: Arc<crate::supervisor_link::SupervisorLink>,
+        active_session_id: String,
+        worker_token: String,
+        decision_model_override: Option<&str>,
+    ) -> Self {
         let own_summary: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
         let sender = Arc::new(LinkAgentMessageController::new(
             link,
@@ -76,7 +94,11 @@ impl DecisionEngine {
         // (the expiry check, the OAuth refresh) through the resolved
         // model's per-request seam. A failed resolution keeps its
         // actionable refusal for every decision.
-        let model = pa_core::session_engine::decision_api::resolve_decision_model(cwd, agent_dir);
+        let model = pa_core::session_engine::decision_api::resolve_decision_model_with_override(
+            cwd,
+            agent_dir,
+            decision_model_override,
+        );
         Self {
             model,
             own_summary,

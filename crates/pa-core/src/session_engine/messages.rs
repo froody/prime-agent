@@ -26,6 +26,7 @@ pub use pa_types::slash_commands::{
 pub const COMPACTION_OUTCOME_CUSTOM_TYPE: &str = "compaction_outcome";
 pub const REFINEMENT_OUTCOME_CUSTOM_TYPE: &str = "refinement_outcome";
 pub const REFINEMENT_NOTICE_CUSTOM_TYPE: &str = "refinement_notice";
+pub use super::interventions::DECISION_STEERING_CUSTOM_TYPE;
 /// The durable single-row disclosure of one provider-retry episode (SANCTIONED
 /// DIVERGENCE, operator ruling 2026-09-23): a user-facing disclosure, never
 /// model context — `convert_to_llm` drops it.
@@ -1118,5 +1119,45 @@ state
             timestamp: 0,
         });
         assert!(convert_to_llm(std::slice::from_ref(&excluded)).is_empty());
+    }
+
+    #[test]
+    fn decision_steering_custom_message_converts_to_user_text() {
+        let steering = AgentMessage::Custom(pa_types::session::CustomMessage {
+            custom_type: DECISION_STEERING_CUSTOM_TYPE.to_string(),
+            content: UserContent::Text("[steering-critic] adjust next step".to_string()),
+            display: true,
+            details: Some(serde_json::json!({ "verdict": "steer_retry" })),
+            timestamp: 42,
+            rest: serde_json::Map::default(),
+        });
+        let converted = convert_to_llm(std::slice::from_ref(&steering));
+        assert_eq!(converted.len(), 1);
+        match &converted[0] {
+            AgentMessage::User(user) => {
+                assert_eq!(user.timestamp, 42);
+                assert_eq!(user.content.text(), "[steering-critic] adjust next step");
+            }
+            _ => panic!("expected user message"),
+        }
+
+        let loop_row: pa_agent::types::AgentMessage = serde_json::from_value(serde_json::json!({
+            "role": "custom",
+            "customType": DECISION_STEERING_CUSTOM_TYPE,
+            "content": "[steering-critic] skip proposed tools",
+            "display": true,
+            "timestamp": 43
+        }))
+        .unwrap();
+        let loop_converted = loop_convert_to_llm(vec![loop_row]);
+        assert_eq!(loop_converted.len(), 1);
+        assert!(matches!(
+            &loop_converted[0],
+            pa_agent::types::Message::User(user)
+                if user.timestamp == 43
+                    && matches!(&user.content, pa_agent::types::UserContent::Parts(parts)
+                        if parts.iter().any(|p| matches!(p, pa_agent::types::UserPart::Text(t)
+                            if t.text == "[steering-critic] skip proposed tools")))
+        ));
     }
 }

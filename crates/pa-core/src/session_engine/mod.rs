@@ -28,6 +28,7 @@ pub mod host_requests;
 mod image_gate;
 pub mod image_model_routing;
 pub mod inbox;
+pub mod interventions;
 pub mod ipython_state;
 pub mod late_sent_messages;
 pub mod messages;

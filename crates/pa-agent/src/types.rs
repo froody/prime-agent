@@ -687,3 +687,44 @@ pub struct ShouldStopAfterTurnContext {
 }
 
 pub type GetContinuationMessagesContext = ShouldStopAfterTurnContext;
+
+/// Context passed to `after_model_call` after one non-error, non-aborted
+/// assistant message finishes streaming and before any proposed tool calls run.
+#[derive(Clone)]
+pub struct AfterModelCallContext {
+    pub message: AssistantMessage,
+    pub has_tool_calls: bool,
+    pub context: AgentContext,
+    pub new_messages: Vec<AgentMessage>,
+    /// 0-based count of assistant responses produced in this loop run.
+    pub turn_index: usize,
+    /// Number of prior steering interventions already applied in this loop run.
+    pub intervention_count: usize,
+}
+
+/// Action returned by `after_model_call`.
+#[derive(Debug, Clone)]
+pub enum AfterModelCallAction {
+    /// Proceed normally (execute proposed tool calls or finish turn).
+    Continue,
+    /// Inject steering messages and start another model turn.
+    ///
+    /// When `message` had tool calls and `skip_tool_calls` is `true`, the loop
+    /// emits synthetic error `ToolResultMessage` rows with `skip_reason` for
+    /// every proposed tool call so assistant `toolCall` / `toolResult` pairing
+    /// stays valid, closes the turn with `TurnEnd`, pushes `messages`, and
+    /// continues to the next assistant turn.
+    Steer {
+        messages: Vec<AgentMessage>,
+        skip_tool_calls: bool,
+        skip_reason: Option<String>,
+    },
+}
+
+/// Boxed future returned by an [`AfterModelCallFn`] hook.
+pub type AfterModelCallFuture = BoxFut<'static, anyhow::Result<AfterModelCallAction>>;
+
+/// Hook called after one non-error, non-aborted assistant message finishes
+/// streaming and before any proposed tool calls execute.
+pub type AfterModelCallFn =
+    Arc<dyn Fn(AfterModelCallContext, AbortSignal) -> AfterModelCallFuture + Send + Sync>;

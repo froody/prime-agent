@@ -6,7 +6,8 @@ use serde_json::{json, Map, Value};
 
 use crate::providers::transform_messages::transform_messages_with_normalizer;
 use crate::types::{
-    AssistantContent, AssistantMessage, Context, Model, ModelExt, TextSignaturePhase, Tool,
+    AssistantContent, AssistantMessage, Context, Model, ModelExt, SimpleToolChoice,
+    TextSignaturePhase, Tool,
 };
 use crate::utils_inner::hash::short_hash;
 use crate::utils_inner::sanitize_unicode::sanitize_surrogates;
@@ -472,6 +473,19 @@ pub fn convert_responses_messages(
 #[derive(Clone, Copy, Debug)]
 pub struct ConvertResponsesToolsOptions {
     pub strict: Option<bool>,
+}
+
+/// Serialize a [`SimpleToolChoice`] to the `OpenAI` Responses API `tool_choice` JSON shape.
+pub(crate) fn responses_tool_choice_to_json(choice: &SimpleToolChoice) -> Value {
+    match choice {
+        SimpleToolChoice::Auto => json!("auto"),
+        SimpleToolChoice::None => json!("none"),
+        SimpleToolChoice::Required => json!("required"),
+        SimpleToolChoice::Tool { name } => json!({
+            "type": "function",
+            "name": name,
+        }),
+    }
 }
 
 /// Convert tool definitions to Responses API tools.

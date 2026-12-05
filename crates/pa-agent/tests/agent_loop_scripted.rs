@@ -14,8 +14,9 @@ use pa_agent::scripted::ScriptedProvider;
 use pa_agent::types::{
     AgentContext, AgentEvent, AgentMessage, AgentTool, AgentToolResult, AgentToolUpdateCallback,
     AssistantContent, AssistantMessage, Message, Model, StopReason, TextContent, ToolExecutionMode,
-    ToolResultContent, ToolResultMessage, UserContent,
+    ToolResultContent, ToolResultMessage, UserContent, UserMessage,
 };
+use pa_agent::{AfterModelCallAction, AfterModelCallContext, AfterModelCallFn};
 
 fn test_model() -> Model {
     Model {
@@ -756,4 +757,276 @@ async fn prompt_while_processing_is_rejected_with_ts_message() {
     );
     agent.abort();
     first.await.unwrap().unwrap();
+}
+
+fn scripted_agent_with_after_model_call(
+    tools: Vec<Arc<dyn AgentTool>>,
+    hook: AfterModelCallFn,
+) -> (Agent, Arc<ScriptedProvider>) {
+    let provider = Arc::new(ScriptedProvider::new(test_model()));
+    let agent = Agent::new(AgentOptions {
+        initial_state: pa_agent::agent::AgentInitialState {
+            model: Some(test_model()),
+            tools: Some(tools),
+            ..Default::default()
+        },
+        stream_fn: Some(provider.stream_fn()),
+        after_model_call: Some(hook),
+        ..Default::default()
+    });
+    (agent, provider)
+}
+
+#[tokio::test]
+async fn steer_with_skip() {
+    let echo = EchoTool::new("echo");
+    let observed = Arc::new(Mutex::new(Vec::<(usize, usize, bool)>::new()));
+    let hook: AfterModelCallFn = {
+        let observed = Arc::clone(&observed);
+        Arc::new(move |ctx: AfterModelCallContext, _signal: AbortSignal| {
+            let observed = Arc::clone(&observed);
+            Box::pin(async move {
+                observed.lock().unwrap().push((
+                    ctx.turn_index,
+                    ctx.intervention_count,
+                    ctx.has_tool_calls,
+                ));
+                if ctx.turn_index == 0 {
+                    Ok(AfterModelCallAction::Steer {
+                        messages: vec![AgentMessage::from(UserMessage {
+                            content: UserContent::Text("rethink approach".into()),
+                            timestamp: 0,
+                        })],
+                        skip_tool_calls: true,
+                        skip_reason: Some("blocked by critic".into()),
+                    })
+                } else {
+                    Ok(AfterModelCallAction::Continue)
+                }
+            })
+        })
+    };
+    let (agent, provider) =
+        scripted_agent_with_after_model_call(vec![Arc::clone(&echo) as Arc<dyn AgentTool>], hook);
+    provider.push_tool_call_turn(
+        None,
+        vec![
+            ("call-1", "echo", serde_json::json!({ "text": "first" })),
+            ("call-2", "echo", serde_json::json!({ "text": "second" })),
+        ],
+    );
+    provider.push_text_turn("corrected answer");
+
+    let turn_ends = Arc::new(Mutex::new(Vec::<Vec<ToolResultMessage>>::new()));
+    let sub = agent
+        .subscribe({
+            let turn_ends = Arc::clone(&turn_ends);
+            move |event, _signal| {
+                let turn_ends = Arc::clone(&turn_ends);
+                Box::pin(async move {
+                    if let AgentEvent::TurnEnd { tool_results, .. } = event {
+                        turn_ends.lock().unwrap().push(tool_results);
+                    }
+                    Ok(())
+                })
+            }
+        })
+        .await;
+
+    agent.prompt("go").await.unwrap();
+    sub.unsubscribe().await;
+
+    assert_eq!(echo.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(*observed.lock().unwrap(), vec![(0, 0, true), (1, 1, false)]);
+
+    let turn_ends = turn_ends.lock().unwrap();
+    assert_eq!(turn_ends.len(), 2);
+    assert!(turn_ends[1].is_empty());
+    let skipped: Vec<String> = turn_ends[0]
+        .iter()
+        .map(|tr| {
+            let text = single_text(&tr.content);
+            format!(
+                "{}:{}:{}:{text}",
+                tr.tool_call_id, tr.tool_name, tr.is_error
+            )
+        })
+        .collect();
+    assert_eq!(
+        skipped,
+        vec![
+            "call-1:echo:true:blocked by critic",
+            "call-2:echo:true:blocked by critic",
+        ]
+    );
+
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 2);
+    let second_call_roles: Vec<String> = calls[1]
+        .messages
+        .iter()
+        .map(|msg| match msg {
+            Message::User(_) => "user".into(),
+            Message::Assistant(_) => "assistant".into(),
+            Message::ToolResult(tr) => format!(
+                "toolResult:{}:{}:{}",
+                tr.tool_call_id, tr.tool_name, tr.is_error
+            ),
+        })
+        .collect();
+    assert_eq!(
+        second_call_roles,
+        vec![
+            "user",
+            "assistant",
+            "toolResult:call-1:echo:true",
+            "toolResult:call-2:echo:true",
+            "user",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn steer_on_final_response() {
+    let observed = Arc::new(Mutex::new(Vec::<(usize, usize, bool)>::new()));
+    let hook: AfterModelCallFn = {
+        let observed = Arc::clone(&observed);
+        Arc::new(move |ctx: AfterModelCallContext, _signal: AbortSignal| {
+            let observed = Arc::clone(&observed);
+            Box::pin(async move {
+                observed.lock().unwrap().push((
+                    ctx.turn_index,
+                    ctx.intervention_count,
+                    ctx.has_tool_calls,
+                ));
+                if ctx.turn_index == 0 {
+                    Ok(AfterModelCallAction::Steer {
+                        messages: vec![AgentMessage::from(UserMessage {
+                            content: UserContent::Text("you missed step 2".into()),
+                            timestamp: 0,
+                        })],
+                        skip_tool_calls: false,
+                        skip_reason: None,
+                    })
+                } else {
+                    // Fail-open on hook error: second turn still completes cleanly.
+                    Err(anyhow::anyhow!("transient critic error"))
+                }
+            })
+        })
+    };
+    let (agent, provider) = scripted_agent_with_after_model_call(vec![], hook);
+    provider.push_text_turn("premature answer");
+    provider.push_text_turn("complete answer");
+
+    agent.prompt("go").await.unwrap();
+
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![(0, 0, false), (1, 1, false)]
+    );
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 2);
+    let user_texts: Vec<String> = calls[1]
+        .messages
+        .iter()
+        .filter_map(|msg| match msg {
+            Message::User(u) => match &u.content {
+                UserContent::Text(text) => Some(text.clone()),
+                UserContent::Parts(parts) => Some(
+                    parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            pa_agent::types::UserPart::Text(t) => Some(t.text.as_str()),
+                            pa_agent::types::UserPart::Image(_) => None,
+                        })
+                        .collect::<String>(),
+                ),
+            },
+            Message::Assistant(_) | Message::ToolResult(_) => None,
+        })
+        .collect();
+    assert_eq!(user_texts, vec!["go", "you missed step 2"]);
+
+    let state = agent.state().await;
+    let assistant_texts: Vec<String> = state
+        .messages
+        .iter()
+        .filter_map(|msg| match msg {
+            AgentMessage::Standard(Message::Assistant(assistant)) => Some(
+                assistant
+                    .content
+                    .iter()
+                    .filter_map(|part| match part {
+                        AssistantContent::Text(t) => Some(t.text.as_str()),
+                        AssistantContent::Thinking(_) | AssistantContent::ToolCall(_) => None,
+                    })
+                    .collect::<String>(),
+            ),
+            AgentMessage::Standard(Message::User(_) | Message::ToolResult(_))
+            | AgentMessage::Custom(_) => None,
+        })
+        .collect();
+    assert_eq!(assistant_texts, vec!["premature answer", "complete answer"]);
+}
+
+#[tokio::test]
+async fn respects_abort_signal() {
+    let echo = EchoTool::new("echo");
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let hook: AfterModelCallFn =
+        Arc::new(move |_ctx: AfterModelCallContext, _signal: AbortSignal| {
+            let entered_tx = Arc::clone(&entered_tx);
+            Box::pin(async move {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<anyhow::Result<AfterModelCallAction>>().await
+            })
+        });
+    let (agent, provider) =
+        scripted_agent_with_after_model_call(vec![Arc::clone(&echo) as Arc<dyn AgentTool>], hook);
+    provider.push_tool_call_turn(
+        None,
+        vec![("call-1", "echo", serde_json::json!({ "text": "never" }))],
+    );
+
+    let agent_ends = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let sub = agent
+        .subscribe({
+            let agent_ends = Arc::clone(&agent_ends);
+            move |event, _signal| {
+                let agent_ends = Arc::clone(&agent_ends);
+                Box::pin(async move {
+                    if let AgentEvent::AgentEnd { aborted, .. } = event {
+                        agent_ends.lock().unwrap().push(aborted);
+                    }
+                    Ok(())
+                })
+            }
+        })
+        .await;
+
+    let run = tokio::spawn({
+        let agent = agent.clone();
+        async move { agent.prompt("go").await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("after_model_call hook did not start in time")
+        .expect("hook channel closed unexpectedly");
+    agent.abort();
+
+    tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .expect("aborted run did not settle in time")
+        .expect("run task panicked")
+        .expect("aborted run should settle cleanly");
+    sub.unsubscribe().await;
+
+    assert_eq!(echo.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.calls().len(), 1);
+    assert_eq!(*agent_ends.lock().unwrap(), vec![true]);
 }

@@ -1590,6 +1590,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-util",
  "url",
  "uuid",
  "yaml_serde",

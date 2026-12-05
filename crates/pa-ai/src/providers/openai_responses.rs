@@ -12,8 +12,8 @@ use crate::event_stream::{
 use crate::models::{clamp_thinking_level, supports_thinking};
 use crate::providers::openai_responses_shared::{
     apply_service_tier_pricing, convert_responses_messages, convert_responses_tools,
-    ConvertResponsesMessagesOptions, ConvertResponsesToolsOptions, ReasoningSummary,
-    ResponsesStreamHooks, OPENAI_TOOL_CALL_PROVIDERS,
+    responses_tool_choice_to_json, ConvertResponsesMessagesOptions, ConvertResponsesToolsOptions,
+    ReasoningSummary, ResponsesStreamHooks, OPENAI_TOOL_CALL_PROVIDERS,
 };
 use crate::providers::simple_options::build_base_options;
 use crate::registry::Provider;
@@ -251,6 +251,12 @@ fn build_params(model: &Model, context: &Context, options: &OpenAIResponsesOptio
                     ConvertResponsesToolsOptions { strict: None }
                 )),
             );
+            if let Some(tool_choice) = &options.base.tool_choice {
+                params.insert(
+                    "tool_choice".into(),
+                    responses_tool_choice_to_json(tool_choice),
+                );
+            }
         }
     }
     if supports_thinking(model) {
@@ -709,6 +715,48 @@ mod tests {
         assert_eq!(
             resolve_request_service_tier(&openai_model, &override_opts),
             Some(ServiceTier::Flex)
+        );
+    }
+
+    #[test]
+    fn simple_tool_choice_serializes_forced_function_when_tools_present() {
+        let model = serde_json::from_value::<Model>(json!({
+            "id": "gpt-4o-mini", "name": "GPT-4o mini",
+            "api": "openai-responses", "provider": "openai",
+            "baseUrl": "https://api.openai.com/v1", "reasoning": false,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 128_000, "maxTokens": 16_384
+        }))
+        .unwrap();
+        let simple = SimpleStreamOptions {
+            base: StreamOptions {
+                tool_choice: Some(crate::types::SimpleToolChoice::Tool {
+                    name: "submit_decision".into(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let base = build_base_options(&model, Some(&simple), None);
+        let options = OpenAIResponsesOptions::from_base(base);
+
+        // Omitted when no tools are provided.
+        let without_tools = build_params(&model, &Context::default(), &options);
+        assert_eq!(without_tools.get("tool_choice"), None);
+
+        let context = Context {
+            tools: Some(vec![crate::types::Tool {
+                name: "submit_decision".into(),
+                description: "Submit decision".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            }]),
+            ..Default::default()
+        };
+        let with_tools = build_params(&model, &context, &options);
+        assert_eq!(
+            with_tools.get("tool_choice"),
+            Some(&json!({ "type": "function", "name": "submit_decision" }))
         );
     }
 }

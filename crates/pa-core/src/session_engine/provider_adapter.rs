@@ -372,6 +372,7 @@ pub fn stream_once_with_image_downgrade_hook(
             metadata: None,
             timeout_ms: None,
             system_prompt_cache_prefix_len,
+            tool_choice: None,
         },
         reasoning: Some(model_thinking_level(options.reasoning)),
         thinking_budgets: None,

@@ -445,4 +445,34 @@ mod tests {
             }])
         );
     }
+
+    #[test]
+    fn simple_tool_choice_serializes_forced_function() {
+        let model = serde_json::from_value::<Model>(json!({
+            "id": "mistral-large-latest", "name": "Mistral Large",
+            "api": "mistral-conversations", "provider": "mistral",
+            "baseUrl": "https://api.mistral.ai/v1", "reasoning": false,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 128_000, "maxTokens": 16_384
+        }))
+        .unwrap();
+        let simple = crate::types::SimpleStreamOptions {
+            base: crate::types::StreamOptions {
+                tool_choice: Some(crate::types::SimpleToolChoice::Tool {
+                    name: "submit_decision".into(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let options = MistralOptions::from_base(
+            crate::providers::simple_options::build_base_options(&model, Some(&simple), None),
+        );
+        let payload = build_chat_payload(&model, &Context::default(), &[], &options);
+        assert_eq!(
+            payload.get("tool_choice"),
+            Some(&json!({ "type": "function", "function": { "name": "submit_decision" } }))
+        );
+    }
 }

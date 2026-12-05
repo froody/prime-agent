@@ -10,6 +10,9 @@ use serde::Deserialize;
 
 use crate::session_engine::model_usage::MODEL_USAGE_CUSTOM_TYPE;
 
+/// The custom-entry tag for billed decision calls (`session_engine::decision_api`).
+pub const DECISION_CUSTOM_TYPE: &str = "decision";
+
 /// The scan-side wire shape of a usage block. Persisted files carry
 /// partial objects (`{input, output, totalTokens}` without
 /// `cacheRead`/`cacheWrite`/`cost`), and TS `JSON.parse` never rejects
@@ -117,7 +120,10 @@ fn billed_row(type_: &str, fields: impl FnOnce() -> Option<BilledRowFields>) -> 
         }
         "custom" => {
             let fields = fields()?;
-            if fields.custom_type.as_deref() != Some(MODEL_USAGE_CUSTOM_TYPE) {
+            if !matches!(
+                fields.custom_type.as_deref(),
+                Some(MODEL_USAGE_CUSTOM_TYPE | DECISION_CUSTOM_TYPE)
+            ) {
                 return None;
             }
             let data = fields.data?;
@@ -160,4 +166,63 @@ pub fn billed_file_entry(entry: &FileEntry) -> Option<BilledRow> {
             .ok()
             .and_then(|fields| BilledRowFields::deserialize(fields).ok())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn decision_custom_entry_classifies_as_billed_row() {
+        let line = json!({
+            "type": "custom",
+            "customType": DECISION_CUSTOM_TYPE,
+            "data": {
+                "provider": "systemone",
+                "modelId": "clef-latest",
+                "mode": "actions",
+                "latencyMs": 42,
+                "usage": {
+                    "input": 120,
+                    "output": 15,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 135,
+                    "cost": {
+                        "input": 0.001,
+                        "output": 0.002,
+                        "cacheRead": 0.0,
+                        "cacheWrite": 0.0,
+                        "total": 0.003
+                    }
+                }
+            }
+        });
+        let row =
+            billed_line("custom", &line.to_string()).expect("decision entry should be billed");
+        assert_eq!(
+            row.model,
+            Some(("systemone".to_string(), "clef-latest".to_string()))
+        );
+        assert_eq!(row.usage.input, 120);
+        assert_eq!(row.usage.output, 15);
+        assert_eq!(row.usage.total_tokens, 135);
+        assert!((row.usage.cost.total.0 - 0.003).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn decision_custom_entry_without_usage_is_ignored() {
+        let line = json!({
+            "type": "custom",
+            "customType": DECISION_CUSTOM_TYPE,
+            "data": {
+                "provider": "systemone",
+                "modelId": "clef-latest",
+                "error": "not configured"
+            }
+        });
+        assert!(billed_line("custom", &line.to_string()).is_none());
+    }
 }

@@ -13,8 +13,9 @@ use crate::event_stream::{
 };
 use crate::models::{clamp_thinking_level, supports_thinking};
 use crate::providers::openai_responses_shared::{
-    convert_responses_messages, convert_responses_tools, ConvertResponsesMessagesOptions,
-    ConvertResponsesToolsOptions, ResponsesStreamHooks, AZURE_TOOL_CALL_PROVIDERS,
+    convert_responses_messages, convert_responses_tools, responses_tool_choice_to_json,
+    ConvertResponsesMessagesOptions, ConvertResponsesToolsOptions, ResponsesStreamHooks,
+    AZURE_TOOL_CALL_PROVIDERS,
 };
 use crate::providers::simple_options::build_base_options;
 use crate::registry::Provider;
@@ -215,6 +216,12 @@ fn build_params(
                     ConvertResponsesToolsOptions { strict: None }
                 )),
             );
+            if let Some(tool_choice) = &options.base.tool_choice {
+                params.insert(
+                    "tool_choice".into(),
+                    responses_tool_choice_to_json(tool_choice),
+                );
+            }
         }
     }
     if supports_thinking(model) {
@@ -610,5 +617,45 @@ mod tests {
         let params = build_params(&model, &Context::default(), &options, "deploy");
         assert_eq!(params.get("store"), Some(&json!(false)));
         assert_eq!(params.get("prompt_cache_key"), None);
+    }
+
+    #[test]
+    fn simple_tool_choice_serializes_forced_function_when_tools_present() {
+        let model = serde_json::from_value::<Model>(json!({
+            "id": "gpt-4o-mini", "name": "GPT-4o mini",
+            "api": "azure-openai-responses", "provider": "azure-openai-responses",
+            "baseUrl": "", "reasoning": false, "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 128_000, "maxTokens": 16_384
+        }))
+        .unwrap();
+        let simple = SimpleStreamOptions {
+            base: StreamOptions {
+                tool_choice: Some(crate::types::SimpleToolChoice::Tool {
+                    name: "submit_decision".into(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let base = build_base_options(&model, Some(&simple), None);
+        let options = AzureOpenAIResponsesOptions::from_base(base);
+
+        let without_tools = build_params(&model, &Context::default(), &options, "deploy");
+        assert_eq!(without_tools.get("tool_choice"), None);
+
+        let context = Context {
+            tools: Some(vec![crate::types::Tool {
+                name: "submit_decision".into(),
+                description: "Submit decision".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            }]),
+            ..Default::default()
+        };
+        let with_tools = build_params(&model, &context, &options, "deploy");
+        assert_eq!(
+            with_tools.get("tool_choice"),
+            Some(&json!({ "type": "function", "name": "submit_decision" }))
+        );
     }
 }

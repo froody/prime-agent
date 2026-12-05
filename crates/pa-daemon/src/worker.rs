@@ -66,9 +66,10 @@ mod commands;
 
 pub use env::{
     strip_inherited_worker_env, WORKER_ACTIVE_SESSION_ID_ENV, WORKER_CWD_ENV,
-    WORKER_DECISION_CHILD_ENV, WORKER_INSTANCE_ID_ENV, WORKER_RECOVERY_JOURNAL_ENV,
-    WORKER_ROLE_ENV, WORKER_SCRIPT_ENV, WORKER_SOCKET_ENV, WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
-    WORKER_SUPERVISOR_SOCKET_ENV, WORKER_TELEMETRY_DISABLED_ENV, WORKER_TOKEN_ENV,
+    WORKER_DECISION_CHILD_ENV, WORKER_DECISION_MODEL_ENV, WORKER_INSTANCE_ID_ENV,
+    WORKER_RECOVERY_JOURNAL_ENV, WORKER_ROLE_ENV, WORKER_SCRIPT_ENV, WORKER_SOCKET_ENV,
+    WORKER_SUPERVISOR_LOST_EXIT_MS_ENV, WORKER_SUPERVISOR_SOCKET_ENV,
+    WORKER_TELEMETRY_DISABLED_ENV, WORKER_TOKEN_ENV,
 };
 use serde_json::Map;
 pub(crate) use session_core::SessionCore;
@@ -472,13 +473,18 @@ impl Worker {
         ) = if decision_child {
             // The Decision API child runs the decision engine; every other
             // session (scripted or not) runs the agent engine family.
+            let decision_model_override = std::env::var(WORKER_DECISION_MODEL_ENV)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
             let engine: std::sync::Arc<dyn SessionEngine> =
-                std::sync::Arc::new(crate::decision_engine::DecisionEngine::new(
+                std::sync::Arc::new(crate::decision_engine::DecisionEngine::new_with_override(
                     &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
                     &config.agent_dir,
                     std::sync::Arc::clone(&roster_link),
                     config.active_session_id.clone(),
                     worker_token.clone(),
+                    decision_model_override.as_deref(),
                 ));
             (engine, None)
         } else {
@@ -860,6 +866,15 @@ impl Worker {
                     worker_token.clone(),
                 ),
             }));
+            let confirm_core = Arc::clone(&core);
+            let confirm_events = events.clone();
+            concrete.set_tool_confirmation_host(std::sync::Arc::new(
+                crate::agent_engine::tool_confirmation::DaemonToolConfirmationHost::new(Arc::new(
+                    move |event| {
+                        emit_worker_event_with(&confirm_core, &confirm_events, event);
+                    },
+                )),
+            ));
         }
         // The live roster activity feed (TS `observeRosterEvent`): busy
         // flips and trigger events coalesce into `worker_roster_delta`
@@ -1234,9 +1249,25 @@ impl pa_core::session_engine::usage_store::UsageStore for CoreUsageStore {
         session_id: String,
         usage: pa_core::session_engine::model_usage::ModelUsage,
     ) -> pa_core::session_engine::usage_store::UsageStoreFuture<'_, std::io::Result<()>> {
-        let core = Arc::clone(&self.core);
         Box::pin(async move {
             let data = serde_json::to_value(&usage)?;
+            self.append_custom_entry(
+                session_id,
+                pa_core::session_engine::model_usage::MODEL_USAGE_CUSTOM_TYPE.to_string(),
+                data,
+            )
+            .await
+        })
+    }
+
+    fn append_custom_entry(
+        &self,
+        session_id: String,
+        custom_type: String,
+        data: serde_json::Value,
+    ) -> pa_core::session_engine::usage_store::UsageStoreFuture<'_, std::io::Result<()>> {
+        let core = Arc::clone(&self.core);
+        Box::pin(async move {
             let mut core = core.lock().unwrap();
             let Some(store) = core.store.as_mut() else {
                 return Err(std::io::Error::other("session store not created"));
@@ -1245,7 +1276,7 @@ impl pa_core::session_engine::usage_store::UsageStore for CoreUsageStore {
             // manager's own id), so only path-backed sessions are fenced.
             if !store.path.as_os_str().is_empty() && store.session_id() != session_id {
                 return Err(std::io::Error::other(format!(
-                    "bill for session {session_id} dropped: the worker moved to session {}",
+                    "custom entry ({custom_type}) for session {session_id} dropped: the worker moved to session {}",
                     store.session_id()
                 )));
             }
@@ -1253,7 +1284,7 @@ impl pa_core::session_engine::usage_store::UsageStore for CoreUsageStore {
                 .persist_entry(
                     "custom",
                     json!({
-                        "customType": pa_core::session_engine::model_usage::MODEL_USAGE_CUSTOM_TYPE,
+                        "customType": custom_type,
                         "data": data,
                     }),
                 )

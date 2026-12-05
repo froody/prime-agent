@@ -77,6 +77,15 @@ pub type OnPayloadHook =
 /// Hook invoked after the HTTP response is received and before the body is read.
 pub type OnResponseHook = std::sync::Arc<dyn Fn(ProviderResponse, &Model) + Send + Sync>;
 
+/// Provider-independent tool choice constraint for `complete_simple` / `stream_simple`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimpleToolChoice {
+    Auto,
+    None,
+    Required,
+    Tool { name: String },
+}
+
 /// Options shared by all providers.
 #[derive(Clone, Default)]
 pub struct StreamOptions {
@@ -97,6 +106,8 @@ pub struct StreamOptions {
     /// prefix ends. Providers that place prompt-cache breakpoints add one
     /// there, so sessions whose prompts differ only after it share the cache.
     pub system_prompt_cache_prefix_len: Option<usize>,
+    /// Provider-independent tool choice constraint.
+    pub tool_choice: Option<SimpleToolChoice>,
 }
 
 impl std::fmt::Debug for StreamOptions {
@@ -119,6 +130,7 @@ impl std::fmt::Debug for StreamOptions {
                 "system_prompt_cache_prefix_len",
                 &self.system_prompt_cache_prefix_len,
             )
+            .field("tool_choice", &self.tool_choice)
             .finish()
     }
 }
