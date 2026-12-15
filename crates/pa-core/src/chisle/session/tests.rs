@@ -55,7 +55,6 @@ fn mode_entry(mode: &str) -> FileEntry {
         payload: CustomEntry {
             custom_type: MODE_ENTRY_TYPE.to_string(),
             data: Some(serde_json::json!({ "mode": mode })),
-            rest: serde_json::Map::default(),
         },
         base: EntryBase {
             id: Some("e1".to_string()),

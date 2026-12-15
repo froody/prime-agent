@@ -1275,10 +1275,27 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
 }
 
 impl SessionEngine {
-    /// Subagent reasoning effort cap for sessions spawned under this engine (`--subagent-effort`).
-    pub subagent_effort: Option<crate::settings::ThinkingLevelSetting>,
-    /// Optional session-scoped override for `decisionModel` (`--decision-model`).
-    pub decision_model: Option<String>,
+    /// Sticky `before_invocation` model router for this session.
+    #[must_use]
+    pub fn sticky_model_router(
+        &self,
+    ) -> std::sync::Arc<super::interventions::model_router::StickyModelRouter> {
+        std::sync::Arc::clone(&self.sticky_model_router)
+    }
+
+    /// After a model switch, the `model.info` handler, the usage
+    /// estimate's context window, and the system prompt follow the model
+    /// the session now runs. The agent loop reads the prompt when a run
+    /// starts, so a run in flight keeps its prompt and the next run reads
+    /// the new one. Model-prompt map errors were reported at creation.
+    pub async fn update_model_facts(&self, model: &pa_types::ai::Model) {
+        let model_info = super::turn_boundary::ModelInfo {
+            id: model.id.clone(),
+            provider: model.provider.clone(),
+            input: model.input.clone(),
+        };
+        let (system_prompt, _) = self.system_prompt_inputs.build(&model_info);
+        self.session.agent().set_system_prompt(system_prompt).await;
         super::turn_boundary::TurnBoundaryRequests::rebind_model_facts(
             &self.turn_boundary,
             model_info,

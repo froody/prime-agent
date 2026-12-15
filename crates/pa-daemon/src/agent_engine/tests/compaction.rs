@@ -1170,8 +1170,7 @@ fn threshold_crossing_inside_one_run_compacts_before_the_next_model_turn() {
                 {"text":"task finished"}
             ]
         }),
-        subagent_effort: None,
-        decision_model: None,
+        128_000 - FAUX_REQUEST_BUDGET - headroom,
     );
     let mut events = Vec::new();
     admit(&engine, "seed".into(), &mut events);
@@ -1220,8 +1219,7 @@ fn failed_mid_run_compaction_resumes_without_retrying_each_tool_round() {
                 {"text":"task finished"}
             ]
         }),
-        subagent_effort: None,
-        decision_model: None,
+        128_000 - FAUX_REQUEST_BUDGET - headroom,
     );
     let mut events = Vec::new();
     admit(&engine, "seed".into(), &mut events);

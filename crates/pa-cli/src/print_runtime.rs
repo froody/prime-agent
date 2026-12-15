@@ -2634,7 +2634,7 @@ connection: close
                 service_tier: None,
             },
         )));
-        let armed_target = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let armed_target = std::sync::Arc::new(std::sync::RwLock::new(None));
         let sticky_slot = std::sync::Arc::new(std::sync::OnceLock::new());
         let router = super::headless_image_model_router(
             &provider_target,

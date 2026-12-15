@@ -975,6 +975,8 @@ impl RlmSubagentHost for InlineHost {
                     max_depth: node.max_depth,
                     model_selector: std::sync::Mutex::new(Some(selector.clone())),
                     thinking: std::sync::Mutex::new(None),
+                    board_path: node.board_path.clone(),
+                    subagent_effort: std::sync::Mutex::new(None),
                     parent: Some(Arc::downgrade(&node)),
                     children: Mutex::new(Vec::new()),
                     engine: OnceLock::new(),
@@ -2229,6 +2231,7 @@ connection: close
                 cwd: None,
                 kind: RlmSpawnKind::Decision,
                 spawned_by_request_id: None,
+                subagent_effort: None,
                 factory: None,
             })
             .await
@@ -2247,6 +2250,7 @@ connection: close
                 cwd: None,
                 kind: RlmSpawnKind::Decision,
                 spawned_by_request_id: None,
+                subagent_effort: None,
                 factory: None,
             })
             .await
@@ -2266,6 +2270,7 @@ connection: close
                 cwd: None,
                 kind: RlmSpawnKind::Decision,
                 spawned_by_request_id: None,
+                subagent_effort: None,
                 factory: None,
             })
             .await
@@ -2273,7 +2278,11 @@ connection: close
         assert_eq!(handle.model, "mock-sys1/decide-v1");
 
         let settled = host
-            .collect(vec![handle.rlm_child_id.clone()], 5_000)
+            .collect(
+                vec![handle.rlm_child_id.clone()],
+                5_000,
+                /*wait_any*/ false,
+            )
             .await
             .unwrap();
         assert_eq!(settled.len(), 1);

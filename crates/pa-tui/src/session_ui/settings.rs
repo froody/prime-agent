@@ -347,12 +347,12 @@ impl SessionUi {
                 .decision_model
                 .clone_from(&self.model_selection.decision_model);
         }
-            SettingAction::SetSubagentEffort(effort) => {
-                self.dispatch_set_subagent_effort(effort, view)
-            }
-            SettingAction::SetDecisionModel(model) => {
-                self.dispatch_set_decision_model(model, view)
-            }
+        // The cached context only: a fresh resolve belongs to `/reload`,
+        // so opening the menu never awaits a package resolve.
+        let theme_ctx = self.resolved_theme_context();
+        values.available_themes = crate::theme::available_theme_names(&theme_ctx);
+        values.available_decision_models =
+            crate::settings_menu::decision_model_choices(&self.model_catalog);
         let rows = crate::settings_menu::settings_menu_rows(&values);
         view.overlay = Some(Overlay::Settings(crate::settings_menu::SettingsMenu::new(
             rows,

@@ -1068,6 +1068,7 @@ fn copy_durable_create_config_keys(
         "rlmMaxDepth",
         "parentSessionPath",
         "boardPath",
+        "models",
         "subagentEffort",
         // The scripted-parent verification seam: a dropped key leaves
         // spawned children scriptless.

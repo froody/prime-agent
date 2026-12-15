@@ -155,8 +155,9 @@ pub struct ModelSelection {
     pub api_key: Option<String>,
     /// The requested thinking level (`--thinking`); the worker clamps it to the supported levels.
     pub thinking: Option<pa_types::ai::ModelThinkingLevel>,
-    /// Subagent reasoning effort cap (`--subagent-effort`).
-    pub subagent_effort: Option<String>,
+    /// The requested delegation effort (`--subagent-effort`); the worker
+    /// layers it into the session prompt and seeds child inheritance.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// Optional session-scoped override for `decisionModel` (`--decision-model`).
     pub decision_model: Option<String>,
 }

@@ -319,9 +319,9 @@ async fn no_skills_and_no_context_files_drop_them_from_the_prompt() {
             ..Default::default()
         })
     };
-    let prompt = build(false).await.unwrap().system_prompt;
+    let prompt = build(false).await.unwrap().system_prompt().await;
     assert!(prompt.contains("probe-skill") && prompt.contains("Probe project rule."));
-    let prompt = build(true).await.unwrap().system_prompt;
+    let prompt = build(true).await.unwrap().system_prompt().await;
     assert!(!prompt.contains("probe-skill") && !prompt.contains("Probe project rule."));
 }
 

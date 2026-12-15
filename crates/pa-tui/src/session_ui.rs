@@ -851,7 +851,9 @@ pub(crate) fn overlay_program_status(view: &AgentView) -> Option<crate::program_
             .needs_input()
             .then_some(Status::Blocked(BlockedKind::Auth)),
         Overlay::ProviderAuth(selector) => Some(Status::Blocked(selector.blocked_kind())),
-        Overlay::Confirm { .. } => Some(Status::Blocked(BlockedKind::Permission)),
+        Overlay::Confirm { .. } | Overlay::ToolConfirmation { .. } => {
+            Some(Status::Blocked(BlockedKind::Permission))
+        }
         Overlay::Onboarding(screen) => screen.blocked_kind().map(Status::Blocked),
         Overlay::ModelPicker(_)
         | Overlay::ChoicePicker(_)
