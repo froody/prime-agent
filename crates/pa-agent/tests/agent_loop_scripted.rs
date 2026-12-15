@@ -938,7 +938,8 @@ async fn steer_on_final_response() {
                         .iter()
                         .filter_map(|part| match part {
                             pa_agent::types::UserPart::Text(t) => Some(t.text.as_str()),
-                            pa_agent::types::UserPart::Image(_) => None,
+                            pa_agent::types::UserPart::Image(_)
+                            | pa_agent::types::UserPart::Video(_) => None,
                         })
                         .collect::<String>(),
                 ),

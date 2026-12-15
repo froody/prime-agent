@@ -370,7 +370,6 @@ fn prepare_compaction_does_not_split_onto_post_compaction_error_or_bookkeeping()
             content: UserContent::Text("Auto-compacted".into()),
             display: true,
             details: None,
-            rest: serde_json::Map::default(),
         },
     };
     let entries = vec![

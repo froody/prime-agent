@@ -695,61 +695,374 @@ mod tests {
         registration.unregister();
     }
 
-        // A sticky text route never downgrades an already-armed image route
-        // on a turn whose images need the vision model.
-        if self.armed_image_route().is_some() {
-            return false;
-        }
-        let Some(model_ref) = model_ref.trim().non_empty() else {
-            return false;
+    /// Routed image-model failover must send the backup retry to the
+    /// candidate provider (never re-pinning `route.target`), clamp the
+    /// candidate's service tier, settle with the backup's attribution, and
+    /// leave the session model untouched.
+    #[test]
+    fn routed_image_failover_serves_retry_on_backup_provider_and_restores() {
+        let vision_def = || pa_ai::faux::FauxModelDefinition {
+            id: "mock-vision".to_string(),
+            name: Some("Mock Vision".to_string()),
+            reasoning: Some(false),
+            input: Some(vec![
+                pa_types::ai::ModelInput::Text,
+                pa_types::ai::ModelInput::Image,
+            ]),
+            cost: None,
+            context_window: Some(128_000),
+            max_tokens: Some(4096),
         };
-        let target = {
-            let mut registry = self.model_registry.lock().expect("model registry lock");
-            registry.refresh();
-            match crate::agent_engine::session_engine_impl::resolve_image_route_target(
-                &registry,
-                model_ref,
-                session_model,
-            ) {
-                Ok(target) => target,
-                Err(_) => return false,
-            }
+        let battery_a =
+            pa_ai::faux::register_faux_provider(pa_ai::faux::RegisterFauxProviderOptions {
+                provider: Some("battery-a".to_string()),
+                models: Some(vec![
+                    pa_ai::faux::FauxModelDefinition {
+                        id: "mock-1".to_string(),
+                        name: Some("Mock 1".to_string()),
+                        reasoning: Some(false),
+                        input: Some(vec![pa_types::ai::ModelInput::Text]),
+                        cost: None,
+                        context_window: Some(128_000),
+                        max_tokens: Some(4096),
+                    },
+                    vision_def(),
+                ]),
+                ..Default::default()
+            });
+        let battery_b =
+            pa_ai::faux::register_faux_provider(pa_ai::faux::RegisterFauxProviderOptions {
+                provider: Some("battery-b".to_string()),
+                models: Some(vec![vision_def()]),
+                ..Default::default()
+            });
+        let retryable_failure = || {
+            pa_ai::faux::FauxResponseStep::Factory(std::sync::Arc::new(|_, _, _, _| {
+                Err("429 rate limited".to_string())
+            }))
         };
-        let is_vision = target.model.input.iter().any(|input| input == "image");
-        if require_vision && !is_vision {
-            return false;
-        }
-        let route_id = self.next_image_route_id.fetch_add(1, Ordering::Relaxed) + 1;
-        *self.image_route.lock().expect("image route lock") = Some(ArmedImageRoute {
-            id: route_id,
-            target,
+        battery_a.set_responses(vec![
+            retryable_failure(),
+            retryable_failure(),
+            retryable_failure(),
+            retryable_failure(),
+        ]);
+        let backup_seen_tier = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let backup_seen_tier_cb = std::sync::Arc::clone(&backup_seen_tier);
+        battery_b.set_responses(vec![pa_ai::faux::FauxResponseStep::Factory(
+            std::sync::Arc::new(move |_, options, _, _| {
+                *backup_seen_tier_cb.lock().unwrap() = options.and_then(|opts| opts.service_tier);
+                Ok(pa_ai::faux::faux_assistant_text_message(
+                    "backup vision reply",
+                    pa_ai::faux::FauxAssistantMessageOptions::default(),
+                ))
+            }),
+        )]);
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("models.json"),
+            serde_json::json!({
+                "providers": {
+                    "battery-a": {
+                        "api": battery_a.api,
+                        "baseUrl": "http://127.0.0.1:9",
+                        "apiKey": "sk-battery-a",
+                        "models": [
+                            {
+                                "id": "mock-1",
+                                "name": "Mock 1",
+                                "api": battery_a.api,
+                                "contextWindow": 128_000,
+                                "maxTokens": 4096
+                            },
+                            {
+                                "id": "mock-vision",
+                                "name": "Mock Vision",
+                                "api": battery_a.api,
+                                "contextWindow": 128_000,
+                                "maxTokens": 4096,
+                                "input": ["text", "image"]
+                            }
+                        ]
+                    },
+                    "battery-b": {
+                        "api": battery_b.api,
+                        "baseUrl": "http://127.0.0.1:9",
+                        "apiKey": "sk-battery-b",
+                        "models": [
+                            {
+                                "id": "mock-vision",
+                                "name": "Mock Vision",
+                                "api": battery_b.api,
+                                "contextWindow": 128_000,
+                                "maxTokens": 4096,
+                                "input": ["text", "image"]
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_image_settings(
+            dir.path(),
+            &serde_json::json!({
+                "imageModel": "battery-a/mock-vision",
+                "retry": {
+                    "enabled": true,
+                    "maxRetries": 1,
+                    "baseDelayMs": 1,
+                    "failover": {
+                        "enabled": true,
+                        "maxRetries": 1,
+                        "baseDelayMs": 1
+                    }
+                }
+            }),
+        );
+        let engine = std::sync::Arc::new(
+            AgentSessionEngine::new(AgentEngineConfig {
+                cwd: dir.path().to_path_buf(),
+                agent_dir,
+                provider: None,
+                model: None,
+                api_key: None,
+                thinking: None,
+                session_dir: None,
+                session_file: None,
+                faux_script: None,
+                supervisor_link: None,
+                telemetry_disabled: Some(true),
+                cron_store: None,
+                queued_steering_probe: None,
+            })
+            .unwrap(),
+        );
+        engine.register_arc();
+        engine.configure_model(EngineModelSelection {
+            provider: Some("battery-a".to_string()),
+            model: Some("mock-1".to_string()),
+            api_key: None,
+            thinking: None,
         });
-        true
+        engine.configure_service_tier(Some(pa_types::ai::ServiceTier::Priority));
+
+        let mut events = Vec::new();
+        engine.run_prompt(
+            0,
+            PromptRequest {
+                batch: Vec::new(),
+                images: one_image(),
+                message: "describe this".to_string(),
+                source: "user".to_string(),
+                agent_message_id: None,
+                custom_message: None,
+            },
+            &|| false,
+            &mut |event| {
+                events.push(event);
+                true
+            },
+        );
+
+        assert_eq!(
+            battery_a.call_count(),
+            2,
+            "primary image provider should receive initial + 1 quick retry only"
+        );
+        assert_eq!(
+            battery_b.call_count(),
+            1,
+            "backup image provider must serve the failover retry"
+        );
+        assert_eq!(
+            *backup_seen_tier.lock().unwrap(),
+            Some(pa_types::ai::ServiceTier::Default),
+            "priority tier must clamp to default for a backup image candidate without fast mode"
+        );
+        let backup_start =
+            events
+                .iter()
+                .find_map(|event| match event {
+                    EngineEvent::AutoRetryStart {
+                        delay_ms,
+                        reason:
+                            pa_core::session_engine::auto_retry::RetryStartReason::Backup {
+                                backup_model,
+                            },
+                        ..
+                    } => Some((*delay_ms, backup_model.clone())),
+                    _ => None,
+                })
+                .expect("backup retry start event");
+        assert_eq!(backup_start, (0, "battery-b/mock-vision".to_string()));
+        let retry_end = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                EngineEvent::AutoRetryEnd {
+                    success,
+                    restored_model,
+                    ..
+                } => Some((*success, restored_model.clone())),
+                _ => None,
+            })
+            .expect("auto_retry_end event");
+        assert_eq!(retry_end, (true, Some("battery-a/mock-vision".to_string())));
+        let turn_end = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                EngineEvent::TurnEnd { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("the routed turn settled");
+        assert_eq!(turn_end["stopReason"], serde_json::json!("stop"));
+        assert_eq!(turn_end["provider"], serde_json::json!("battery-b"));
+        assert_eq!(turn_end["model"], serde_json::json!("mock-vision"));
+        assert_eq!(engine.session_model().unwrap().id, "mock-1");
+        assert_eq!(engine.session_model().unwrap().provider, "battery-a");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::ModelChange(_))),
+            "routed image failover must not mutate the session model"
+        );
+        let agent = engine
+            .built_handles()
+            .expect("session built by routed turn")
+            .turn_agent
+            .clone();
+        assert!(agent.model_override().is_none());
+        let restored_target = engine
+            .provider_target
+            .read()
+            .expect("provider target lock")
+            .clone()
+            .expect("provider target restored");
+        assert_eq!(
+            (
+                restored_target.model.provider.as_str(),
+                restored_target.model.id.as_str()
+            ),
+            ("battery-a", "mock-1")
+        );
+
+        battery_a.unregister();
+        battery_b.unregister();
     }
 
-    /// Clear any active one-turn image route (used by turn cleanup).
-    pub(crate) fn clear_image_route(&self) {
-        *self.image_route.lock().expect("image route lock") = None;
-    }
+    #[test]
+    fn sticky_model_route_yields_to_image_model_and_skips_text_only_for_image_turns() {
+        let _guard = crate::agent_engine::FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registration =
+            pa_ai::faux::register_faux_provider(pa_ai::faux::RegisterFauxProviderOptions {
+                provider: Some("battery".to_string()),
+                models: Some(vec![
+                    pa_ai::faux::FauxModelDefinition {
+                        id: "mock-1".to_string(),
+                        name: Some("Mock 1".to_string()),
+                        reasoning: Some(false),
+                        input: Some(vec![pa_types::ai::ModelInput::Text]),
+                        cost: None,
+                        context_window: Some(128_000),
+                        max_tokens: Some(4096),
+                    },
+                    pa_ai::faux::FauxModelDefinition {
+                        id: "mock-text-alt".to_string(),
+                        name: Some("Mock Text Alt".to_string()),
+                        reasoning: Some(false),
+                        input: Some(vec![pa_types::ai::ModelInput::Text]),
+                        cost: None,
+                        context_window: Some(128_000),
+                        max_tokens: Some(4096),
+                    },
+                    pa_ai::faux::FauxModelDefinition {
+                        id: "mock-vision".to_string(),
+                        name: Some("Mock Vision".to_string()),
+                        reasoning: Some(false),
+                        input: Some(vec![
+                            pa_types::ai::ModelInput::Text,
+                            pa_types::ai::ModelInput::Image,
+                        ]),
+                        cost: None,
+                        context_window: Some(128_000),
+                        max_tokens: Some(4096),
+                    },
+                ]),
+                ..Default::default()
+            });
+        let dir = tempfile::TempDir::new().unwrap();
+        let engine = image_route_engine(
+            dir.path(),
+            &serde_json::json!({ "imageModel": "battery/mock-vision" }),
+            &registration.api,
+        );
+        std::fs::write(
+            dir.path().join("agent").join("models.json"),
+            serde_json::json!({
+                "providers": {
+                    "battery": {
+                        "api": &registration.api,
+                        "baseUrl": "http://127.0.0.1:9",
+                        "apiKey": "sk-battery",
+                        "models": [
+                            {
+                                "id": "mock-1",
+                                "name": "Mock 1",
+                                "api": &registration.api,
+                                "contextWindow": 128_000,
+                                "maxTokens": 4096
+                            },
+                            {
+                                "id": "mock-text-alt",
+                                "name": "Mock Text Alt",
+                                "api": &registration.api,
+                                "contextWindow": 128_000,
+                                "maxTokens": 4096
+                            },
+                            {
+                                "id": "mock-vision",
+                                "name": "Mock Vision",
+                                "api": &registration.api,
+                                "contextWindow": 128_000,
+                                "maxTokens": 4096,
+                                "input": ["text", "image"]
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let session_model = engine.resolve_model().expect("session model");
 
-    /// One-turn image-route arm: when the session model is text-only and the
-    /// turn carries images, resolve `imageModel` through the session's live
-    /// registry (honoring `allowedModels` and `blockImages`) and arm it for
-    /// that turn.
-    pub(crate) fn arm_image_route_for_turn(
-        &self,
-        has_images: bool,
-        session_model: &pa_agent::types::Model,
-    ) -> Result<(), String> {
-        // An image-free turn clears any leftover route.
-        self.clear_image_route();
-        if !has_images {
-            return Ok(());
-        }
-        // `images.blockImages` blocks image turns at the boundary before any
-        // `imageModel` fallback can silently route around the setting.
-        if self.settings_manager.reopen().get_block_images() {
-            return Err(pa_core::session_engine::image_gate::IMAGES_BLOCKED_MESSAGE.to_string());
-        }
+        // Text-only candidate is rejected when the turn carries images.
+        assert!(!engine.arm_sticky_model_route("battery/mock-text-alt", true, &session_model));
+        assert!(engine.armed_image_route().is_none());
+
+        // Plain text turn arms the sticky candidate.
+        assert!(engine.arm_sticky_model_route("battery/mock-text-alt", false, &session_model));
+        assert_eq!(
+            engine.armed_image_route().unwrap().target.model.id,
+            "mock-text-alt"
+        );
+        engine.clear_image_route();
+
+        // Armed `imageModel` takes precedence over sticky model routing.
+        engine.arm_image_turn_route(true).expect("image route");
+        assert!(!engine.arm_sticky_model_route("battery/mock-text-alt", false, &session_model));
+        assert_eq!(
+            engine.armed_image_route().unwrap().target.model.id,
+            "mock-vision"
+        );
+        engine.clear_image_route();
+        registration.unregister();
     }
 }

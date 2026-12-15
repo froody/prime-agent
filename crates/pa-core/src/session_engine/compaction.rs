@@ -995,7 +995,6 @@ mod tests {
                 content: pa_types::ai::UserContent::Text(text.to_string()),
                 display: true,
                 details: None,
-                rest: serde_json::Map::default(),
             },
             base: EntryBase {
                 id: Some(id.to_string()),

@@ -108,7 +108,7 @@ pub fn resolve_decision_model_from_settings(
     Ok(ResolvedDecisionModel {
         model,
         registry: Arc::new(Mutex::new(registry)),
-        settings,
+        settings: settings.reopen(),
     })
 }
 

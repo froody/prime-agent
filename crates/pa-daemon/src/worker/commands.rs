@@ -163,7 +163,7 @@ impl Worker {
                 "heartbeat_get" => self.handle_heartbeat_get(payload),
                 "heartbeat_set" => self.handle_heartbeat_set(payload).await,
                 "heartbeat_update" => self.handle_heartbeat_update(payload).await,
-                "get_semantic_edges" => self.handle_get_semantic_edges(),
+                "get_semantic_edges" => self.handle_get_semantic_edges().await,
                 other => response_failure(
                     None,
                     command_type,

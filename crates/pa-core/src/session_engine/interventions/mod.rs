@@ -421,7 +421,7 @@ pub(crate) fn last_user_text(messages: &[AgentMessage], max_chars: usize) -> Opt
                 .iter()
                 .filter_map(|part| match part {
                     UserPart::Text(t) => Some(t.text.as_str()),
-                    UserPart::Image(_) => None,
+                    UserPart::Image(_) | UserPart::Video(_) => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
