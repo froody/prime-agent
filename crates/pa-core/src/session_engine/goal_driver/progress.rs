@@ -20,6 +20,14 @@ pub(crate) const CONTINUATION_NO_PROGRESS_BACKOFF_BASE_MS: u64 = 10_000;
 pub const CONTINUATION_NO_PROGRESS_CAP_REASON: &str =
     "Goal continuation cap reached: consecutive turns made no progress";
 
+/// Consecutive tool-less `[goal: continuation]` turns before the goal
+/// auto-pauses (catches "Nothing has changed, still waiting..." tight loops).
+pub const IDLE_CONTINUATION_PAUSE_CAP: u32 = 3;
+
+/// The durable reason recorded when repeated tool-less continuations pause a goal.
+pub const IDLE_CONTINUATION_PAUSE_REASON: &str =
+    "Paused after 3 consecutive goal continuation turns without tool calls";
+
 /// The durable one-shot wake's cron label: the daemon's boundary sites arm a
 /// one-shot cron at [`GoalDriver::backoff_wake_at`], so the backoff retry actually runs.
 pub const GOAL_BACKOFF_WAKE_CRON_LABEL: &str = "goal-backoff-wake";
@@ -55,6 +63,104 @@ pub fn turn_produced_no_output(message: &pa_agent::types::AssistantMessage) -> b
         pa_agent::types::AssistantContent::Thinking(thinking) => thinking.thinking.is_empty(),
         pa_agent::types::AssistantContent::ToolCall(_) => false,
     })
+}
+
+fn is_minted_goal_continuation_details(details: Option<&serde_json::Value>) -> bool {
+    let Some(details) = details else {
+        return false;
+    };
+    let is_continuation =
+        details.get("kind").and_then(serde_json::Value::as_str) == Some("continuation");
+    // Initial `/goal` start prompts carry `continuationsUsed: 0`; only minted
+    // continuations (`continuationsUsed >= 1`) count toward the idle streak.
+    let minted = details
+        .get("continuationsUsed")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|count| count > 0);
+    is_continuation && minted
+}
+
+/// Whether `turn` was driven directly by a minted `[goal: continuation]` prompt
+/// (`continuationsUsed > 0`) and finished without executing any tool calls
+/// (text/thinking only). Normal turns that run tools before emitting a final
+/// text summary, and initial `/goal` start turns, return `false`.
+#[must_use]
+pub fn turn_was_toolless_continuation(
+    session: &SessionManager,
+    turn: &pa_agent::types::AssistantMessage,
+) -> bool {
+    if turn.stop_reason == pa_agent::types::StopReason::Error || turn_produced_no_output(turn) {
+        return false;
+    }
+    if turn
+        .content
+        .iter()
+        .any(|part| matches!(part, pa_agent::types::AssistantContent::ToolCall(_)))
+    {
+        return false;
+    }
+    for entry in session.get_branch(None).into_iter().rev() {
+        match entry {
+            pa_types::session::FileEntry::Message { message, .. } => match &message {
+                pa_types::session::AgentMessage::ToolResult(_)
+                | pa_types::session::AgentMessage::BashExecution(_)
+                | pa_types::session::AgentMessage::User(_) => return false,
+                pa_types::session::AgentMessage::Assistant(assistant) => {
+                    if assistant.content.iter().any(|part| {
+                        matches!(part, pa_types::ai::AssistantContentBlock::ToolCall(_))
+                    }) {
+                        return false;
+                    }
+                }
+                pa_types::session::AgentMessage::Custom(custom) => {
+                    if custom.custom_type == crate::goals::GOAL_CONTEXT_CUSTOM_TYPE {
+                        return is_minted_goal_continuation_details(custom.details.as_ref());
+                    }
+                    if matches!(
+                        custom.custom_type.as_str(),
+                        "agent_message"
+                            | "heartbeat_prompt"
+                            | "async_bash_completion"
+                            | "agent_inbox_notice"
+                    ) {
+                        return false;
+                    }
+                }
+                pa_types::session::AgentMessage::BranchSummary(_)
+                | pa_types::session::AgentMessage::CompactionSummary(_) => {}
+            },
+            pa_types::session::FileEntry::CustomMessage { payload, .. } => {
+                if payload.custom_type == crate::goals::GOAL_CONTEXT_CUSTOM_TYPE {
+                    return is_minted_goal_continuation_details(payload.details.as_ref());
+                }
+                if matches!(
+                    payload.custom_type.as_str(),
+                    "agent_message"
+                        | "heartbeat_prompt"
+                        | "async_bash_completion"
+                        | "agent_inbox_notice"
+                ) {
+                    return false;
+                }
+            }
+            pa_types::session::FileEntry::Header { .. }
+            | pa_types::session::FileEntry::ToolStarted { .. }
+            | pa_types::session::FileEntry::ToolProgress { .. }
+            | pa_types::session::FileEntry::ThinkingLevelChange { .. }
+            | pa_types::session::FileEntry::ModelChange { .. }
+            | pa_types::session::FileEntry::ServiceTierChange { .. }
+            | pa_types::session::FileEntry::Compaction { .. }
+            | pa_types::session::FileEntry::BranchSummary { .. }
+            | pa_types::session::FileEntry::Custom { .. }
+            | pa_types::session::FileEntry::Label { .. }
+            | pa_types::session::FileEntry::SessionInfo { .. }
+            | pa_types::session::FileEntry::SessionState { .. }
+            | pa_types::session::FileEntry::ChildUsageAttributed { .. }
+            | pa_types::session::FileEntry::GitState { .. }
+            | pa_types::session::FileEntry::Unknown { .. } => {}
+        }
+    }
+    false
 }
 
 /// The just-settled turn's provider-failure text on a terminal failure (stop
@@ -164,8 +270,8 @@ impl GoalDriver {
                 }
                 return Ok(false);
             }
-            // The turn produced output: the streak resets and any armed
-            // backoff window clears — and the reset persists.
+            // The turn produced output: the error/empty streak resets and any
+            // armed backoff window clears — and the reset persists.
             if self.no_progress_streak != 0 {
                 self.no_progress_streak = 0;
                 self.no_progress_backoff_until_ms = 0;
@@ -180,6 +286,16 @@ impl GoalDriver {
                     },
                 )?;
             }
+            if turn_was_toolless_continuation(session, turn) {
+                self.counted_no_progress_turn_ms = Some(turn.timestamp);
+                self.idle_continuation_streak += 1;
+                if self.idle_continuation_streak >= IDLE_CONTINUATION_PAUSE_CAP {
+                    self.pause(session, IDLE_CONTINUATION_PAUSE_REASON)?;
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            self.idle_continuation_streak = 0;
         }
         Ok(true)
     }

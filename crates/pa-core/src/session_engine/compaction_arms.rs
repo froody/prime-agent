@@ -27,6 +27,18 @@ impl AgentSession {
             .max()
     }
 
+    /// Current estimated context token count of the live loop message list.
+    pub async fn estimated_context_tokens(&self) -> u64 {
+        let state = self.agent.state().await;
+        let messages: Vec<SessionAgentMessage> = state
+            .messages
+            .iter()
+            .filter_map(|message| serde_json::to_value(message).ok())
+            .filter_map(|value| serde_json::from_value(value).ok())
+            .collect();
+        compaction::estimate_context_tokens(&messages).tokens
+    }
+
     /// Whether an automatic threshold compaction is due at a turn boundary:
     /// the live loop context over the model's context window against the
     /// effective threshold; usage before the latest compaction never re-triggers.

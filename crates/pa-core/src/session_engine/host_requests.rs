@@ -93,6 +93,21 @@ pub fn handle_goal_host_request(
             let goal = create_goal_from_host(driver, session, objective, token_budget)?;
             Ok(goal_host_response(&goal, false))
         }
+        "goal.pause" => {
+            if driver.state().status != GoalStatus::Active {
+                anyhow::bail!("cannot pause goal because this thread has no active goal");
+            }
+            let reason = match record.get("reason") {
+                Some(Value::String(text)) if !text.trim().is_empty() => text.trim(),
+                None | Some(Value::Null | Value::String(_)) => "Paused by agent while waiting",
+                Some(_) => anyhow::bail!("goal.pause reason must be a string when provided"),
+            };
+            driver.pause(session, reason)?;
+            Ok(goal_host_response(
+                &driver.state_with_creation_elapsed(),
+                false,
+            ))
+        }
         "goal.complete" => {
             let goal = complete_goal_from_host(driver, session)?;
             Ok(goal_host_response(&goal, true))
@@ -535,5 +550,33 @@ mod tests {
         assert!(error
             .to_string()
             .contains("unknown RLM heartbeat request type"));
+    }
+
+    #[test]
+    fn goal_pause_host_request_pauses_active_goal() {
+        let mut session = persisted_session();
+        let mut driver = GoalDriver::new();
+
+        // Pausing with no active goal errors cleanly.
+        let err = handle_goal_host_request("goal.pause", &json!({}), &mut driver, &mut session)
+            .unwrap_err();
+        assert!(err.to_string().contains("no active goal"));
+
+        driver
+            .start(&mut session, "coordinate handoff", None)
+            .unwrap();
+        let paused = handle_goal_host_request(
+            "goal.pause",
+            &json!({ "reason": "Waiting for peer reply on Buzz" }),
+            &mut driver,
+            &mut session,
+        )
+        .unwrap();
+        let goal = paused.goal.expect("paused goal payload");
+        assert_eq!(goal.status, GoalStatus::Paused);
+        assert_eq!(
+            driver.state().last_reason.as_deref(),
+            Some("Waiting for peer reply on Buzz")
+        );
     }
 }

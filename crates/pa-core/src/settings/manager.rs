@@ -11,7 +11,7 @@ use super::merge::{deep_merge, migrate};
 use super::storage::{SettingsScope, SettingsStorage};
 use super::types::{
     InterventionsSettings, QueueModeSetting, Settings, ThinkingLevelSetting, TransportSetting,
-    UpdateChannel,
+    UpdateChannel, DEFAULT_MAX_GOAL_CONTINUATIONS,
 };
 
 pub const RECENT_MODELS_LIMIT: usize = 20;
@@ -824,6 +824,22 @@ impl SettingsManager {
             .and_then(|inbox| inbox.burst_window_ms)
             .filter(|ms| *ms > 0)
             .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_BURST_WINDOW_MS)
+    }
+
+    /// Maximum `[goal: continuation]` turns per active window before auto-pausing
+    /// (`goals.maxContinuations`; default 50; `0` disables the cap).
+    #[must_use]
+    pub fn get_goal_max_continuations(&self) -> Option<u32> {
+        match self
+            .merged
+            .goals
+            .as_ref()
+            .and_then(|goals| goals.max_continuations)
+        {
+            Some(0) => None,
+            Some(cap) => Some(cap),
+            None => Some(DEFAULT_MAX_GOAL_CONTINUATIONS),
+        }
     }
 
     /// The steering queue's delivery mode: `all` co-delivers every queued message at

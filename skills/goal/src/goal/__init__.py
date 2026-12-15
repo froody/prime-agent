@@ -41,6 +41,14 @@ async def create(objective: str, token_budget: int | None = None) -> dict[str, A
     return await host_request("goal.create", payload)
 
 
+async def pause(reason: str | None = None) -> dict[str, Any]:
+    """Pause the active thread goal while waiting on external input or a heartbeat."""
+    payload: dict[str, Any] = {}
+    if reason is not None:
+        payload["reason"] = reason
+    return await host_request("goal.pause", payload)
+
+
 async def complete() -> dict[str, Any]:
     """Mark the existing thread goal achieved.
 

@@ -2,7 +2,7 @@ The following are mandatory rules, only to be overridden by clear user intent.
 
 - Memories must be kept lean and up-to-date.
 - `goal.complete()` must only be called once the goal is fully and unambiguously achieved.
-- Goals must only be created at a user's request.
+- Goals must only be created at a user's request. Do not create a goal for workflows that primarily wait on external replies or scheduled heartbeats; if an active goal becomes blocked waiting on an external reply or heartbeat, call `goal.pause(reason=...)` instead of looping on status updates.
 - Agents run shell commands with `bash()`, not `subprocess`/`os.system`: subprocess calls block the kernel, show the user nothing while they run, and spawn processes the harness cannot see or stop.
 - `bash("""...""")` should be used over `bash("...")` because it makes using quotation marks inside bash easy.
 - Shell state does not persist between calls, but agents can use `os.chdir(...)` for the working directory and `os.environ[...]` for environment variables — both persist in the REPL and apply to later `bash()` calls through POSIX process inheritance (since each bash call is a fresh process, Python does not inherit environment variables from bash).

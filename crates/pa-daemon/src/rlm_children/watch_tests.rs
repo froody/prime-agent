@@ -4724,3 +4724,79 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
     assert_eq!(received[1]["command"]["outcome"]["answerPreview"], "done");
     assert_eq!(received[1]["command"]["outcome"]["repliedSinceTask"], true);
 }
+
+#[tokio::test]
+async fn has_busy_children_defers_for_settled_child_streaming_followup_and_wakes_settle_hook() {
+    let peers = Arc::new(std::sync::Mutex::new(vec![json!({
+        "activeSessionId": "child-followup",
+        "isStreaming": true,
+        "unfinishedActionCount": 0,
+    })]));
+    let (sessions, _kill_rx) = sessions_with_roster_peers(Arc::clone(&peers), 20).await;
+
+    let hook_fired = Arc::new(tokio::sync::Notify::new());
+    let hook_notify = Arc::clone(&hook_fired);
+    sessions.set_settle_hook(Arc::new(move || {
+        hook_notify.notify_one();
+    }));
+
+    // Register an already-settled direct child (`RunState::reseeded(Done)`).
+    sessions
+        .inner
+        .children
+        .lock()
+        .await
+        .push(Arc::new(Mutex::new(ChildRecord {
+            rlm_child_id: "child-id".to_string(),
+            session_name: "r2a".to_string(),
+            active_session_id: "child-followup".to_string(),
+            session_id: Some("child-file".to_string()),
+            session_dir: "/tmp".to_string(),
+            model: String::new(),
+            label: "task".to_string(),
+            started_at_ms: 0,
+            run: RunState::reseeded(RunVerdict::Done),
+            decision_child: false,
+            answer_preview: None,
+            answer_text: None,
+            answer_captured: false,
+            replied_since_task: false,
+            progress_note: None,
+            tool_use_count: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+            live_observation: None,
+            direct_observation: Arc::new(Mutex::new(())),
+            notice_delivered: true,
+            factory: false,
+            factory_task_busy: None,
+            refine_child: false,
+            retirement: Retirement::live(),
+            session_file: None,
+            last_emitted_status: None,
+            last_published_outcome: None,
+            outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        })));
+
+    assert!(
+        !sessions.any_running().await,
+        "initial spawn run is already settled"
+    );
+    assert!(
+        sessions.has_busy_children().await,
+        "settled child streaming a follow-up must hold the goal continuation gate"
+    );
+
+    // Once the child returns to idle in the peer roster, the watcher fires `settle_hook`.
+    *peers.lock().unwrap() = vec![json!({
+        "activeSessionId": "child-followup",
+        "isStreaming": false,
+        "unfinishedActionCount": 0,
+    })];
+    tokio::time::timeout(Duration::from_secs(3), hook_fired.notified())
+        .await
+        .expect("follow-up idle watcher should fire settle_hook once child goes idle");
+    assert!(!sessions.has_busy_children().await);
+}

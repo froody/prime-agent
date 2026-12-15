@@ -95,10 +95,10 @@ impl SessionRuntime {
         // TS `_completeGoalFromHost` clears the queued goal contexts: a continuation
         // queued behind the completing turn never runs post-completion.
         let goal_complete_purge = self.goal_complete_purge.clone();
-        for request_type in ["goal.get", "goal.create", "goal.complete"] {
+        for request_type in ["goal.get", "goal.create", "goal.pause", "goal.complete"] {
             let driver = driver.clone();
             let session = goal_session.clone();
-            let purge = if request_type == "goal.complete" {
+            let purge = if matches!(request_type, "goal.complete" | "goal.pause") {
                 goal_complete_purge.clone()
             } else {
                 None
@@ -232,7 +232,7 @@ mod tests {
             sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
         let mut handlers = HostRequestHandlers::default();
-        runtime.register_host_handlers(session, &mut handlers);
+        runtime.register_host_handlers(session.clone(), &mut handlers);
 
         let create = handlers.get("goal.create").unwrap().clone();
         create(payload(serde_json::json!({
@@ -247,11 +247,28 @@ mod tests {
             .unwrap();
         assert_eq!(purges.load(std::sync::atomic::Ordering::SeqCst), 0);
 
+        let pause = handlers.get("goal.pause").unwrap().clone();
+        let paused = pause(payload(serde_json::json!({
+            "type": "goal.pause",
+            "reason": "Waiting on external reply"
+        })))
+        .await
+        .unwrap();
+        assert_eq!(paused["goal"]["status"], "paused");
+        assert_eq!(purges.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let resume_driver = runtime.goal_driver();
+        resume_driver
+            .lock()
+            .await
+            .resume(&mut *session.lock().await)
+            .unwrap();
+
         let complete = handlers.get("goal.complete").unwrap().clone();
         complete(payload(serde_json::json!({ "type": "goal.complete" })))
             .await
             .unwrap();
-        assert_eq!(purges.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(purges.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

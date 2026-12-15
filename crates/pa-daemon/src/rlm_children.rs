@@ -465,6 +465,10 @@ struct SupervisorChildSessionsInner {
     /// Optional session-level `--decision-model` override propagated from the
     /// parent's create payload into decision children and nested children.
     decision_model_override: std::sync::Mutex<Option<String>>,
+    /// Guards the single background watcher that waits for settled children
+    /// handling follow-up work (e.g. `agent_message`) to return to idle and
+    /// then invokes `settle_hook`.
+    followup_watch_active: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for SupervisorChildSessionsInner {
@@ -678,6 +682,7 @@ impl SupervisorChildSessions {
                 child_update_sink: std::sync::Mutex::new(None),
                 semantic_edges: std::sync::Mutex::new(None),
                 decision_model_override: std::sync::Mutex::new(None),
+                followup_watch_active: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -813,6 +818,23 @@ impl SupervisorChildSessions {
     /// not fired).
     pub async fn any_running(&self) -> bool {
         self.inner.any_running().await
+    }
+
+    /// Whether any tracked child run is unsettled OR a previously settled
+    /// direct child is currently busy handling follow-up work (for example,
+    /// an `agent_message` sent after its initial spawn turn settled). When a
+    /// settled child is busy, arms a deduplicated idle watcher so the
+    /// registered `settle_hook` fires once it returns to idle.
+    pub async fn has_busy_children(&self) -> bool {
+        if self.inner.any_running().await {
+            return true;
+        }
+        let busy_ids = self.inner.busy_settled_child_ids().await;
+        if busy_ids.is_empty() {
+            return false;
+        }
+        self.inner.ensure_followup_idle_watcher(busy_ids);
+        true
     }
 
     /// The last [`Self::any_running`] verdict, without awaiting the
@@ -1358,6 +1380,109 @@ impl SupervisorChildSessionsInner {
     pub(crate) async fn any_running(&self) -> bool {
         let children = self.children.lock().await;
         any_unsettled(&children).await
+    }
+
+    /// Active session ids of settled (non-deleted) direct children whose live
+    /// supervisor peer snapshot currently reports streaming or unfinished work.
+    pub(crate) async fn busy_settled_child_ids(&self) -> Vec<String> {
+        let tracked: std::collections::HashSet<String> = {
+            let children = self.children.lock().await.clone();
+            let mut ids = std::collections::HashSet::new();
+            for record in children {
+                let guard = record.lock().await;
+                if !guard.retirement.closed_by_parent() && !guard.active_session_id.is_empty() {
+                    ids.insert(guard.active_session_id.clone());
+                }
+            }
+            ids
+        };
+        if tracked.is_empty() {
+            return Vec::new();
+        }
+        let Ok(data) = self
+            .link
+            .request_success(
+                json!({ "type": "list_agent_peers", "workerToken": self.worker_token }),
+                Duration::from_secs(2),
+            )
+            .await
+        else {
+            return Vec::new();
+        };
+        data.get("peers")
+            .and_then(Value::as_array)
+            .map(|peers| {
+                peers
+                    .iter()
+                    .filter_map(|peer| {
+                        let id = peer.get("activeSessionId").and_then(Value::as_str)?;
+                        if !tracked.contains(id) {
+                            return None;
+                        }
+                        let streaming = peer
+                            .get("isStreaming")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let unfinished = peer
+                            .get("unfinishedActionCount")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        (streaming || unfinished > 0).then(|| id.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Spawn a single background watcher that waits for settled children
+    /// handling follow-up work to go idle and then triggers `settle_hook` so
+    /// deferred goal/autonomous continuations wake cleanly.
+    pub(crate) fn ensure_followup_idle_watcher(self: &Arc<Self>, initial_busy_ids: Vec<String>) {
+        if self
+            .followup_watch_active
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            struct ActiveGuard(Arc<SupervisorChildSessionsInner>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    self.0
+                        .followup_watch_active
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let active_guard = ActiveGuard(Arc::clone(&inner));
+            let mut busy_ids = initial_busy_ids;
+            while !busy_ids.is_empty() {
+                for id in &busy_ids {
+                    inner
+                        .wait_for_child(id, Duration::from_millis(WATCH_WAIT_SLICE_MS))
+                        .await;
+                }
+                busy_ids = inner.busy_settled_child_ids().await;
+                if !busy_ids.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(WATCH_POLL_INTERVAL_MS)).await;
+                }
+            }
+            drop(active_guard);
+            let hook = inner
+                .settle_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                std::thread::spawn(move || hook());
+            }
+        });
     }
 
     /// Re-read [`Self::any_running`] into the `running` feed after a

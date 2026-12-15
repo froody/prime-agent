@@ -215,6 +215,9 @@ impl AgentSessionEngine {
             faux_model: std::sync::OnceLock::new(),
             overflow_recovery: std::sync::Mutex::new(OverflowRecovery::default()),
             auto_compaction_abort: std::sync::Mutex::new(None),
+            auto_compaction_breaker: std::sync::Mutex::new(
+                crate::auto_compaction::AutoCompactionBreaker::default(),
+            ),
             compaction_summary_sink: std::sync::Mutex::new(None),
             progress_note_emit: std::sync::Mutex::new(None),
             roster_push_hook: std::sync::Mutex::new(None),

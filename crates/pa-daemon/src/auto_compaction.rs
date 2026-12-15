@@ -36,6 +36,60 @@ pub(crate) enum AutoCompactionRun {
     Cancelled,
 }
 
+/// Consecutive non-shrinking threshold compactions before pausing automatic
+/// threshold checks to avoid per-turn prompt-cache churn.
+const AUTO_COMPACTION_NO_SHRINK_CAP: u32 = 2;
+
+/// Settled model turns to skip threshold auto-compaction after the breaker
+/// trips (manual `/compact` and overflow compaction are unaffected).
+const AUTO_COMPACTION_COOLDOWN_TURNS: u32 = 4;
+
+/// Circuit breaker that pauses threshold auto-compaction for a few turns when
+/// consecutive compactions fail to reduce context size by at least 5% or keep
+/// reusing the same `first_kept_entry_id`.
+#[derive(Debug, Default)]
+pub(crate) struct AutoCompactionBreaker {
+    last_first_kept_entry_id: Option<String>,
+    consecutive_no_shrink: u32,
+    cooldown_turns_remaining: u32,
+}
+
+impl AutoCompactionBreaker {
+    pub(crate) fn is_cooling_down(&self) -> bool {
+        self.cooldown_turns_remaining > 0
+    }
+
+    pub(crate) fn note_turn_completed(&mut self) {
+        self.cooldown_turns_remaining = self.cooldown_turns_remaining.saturating_sub(1);
+    }
+
+    /// Record a completed threshold compaction and return `true` when the
+    /// cooldown breaker trips.
+    pub(crate) fn record_compaction(
+        &mut self,
+        first_kept_entry_id: &str,
+        tokens_before: u64,
+        tokens_after: Option<u64>,
+    ) -> bool {
+        let same_boundary = self.last_first_kept_entry_id.as_deref() == Some(first_kept_entry_id);
+        let no_meaningful_shrink = tokens_after.is_some_and(|after| {
+            tokens_before > 0 && after.saturating_mul(100) >= tokens_before.saturating_mul(95)
+        });
+        self.last_first_kept_entry_id = Some(first_kept_entry_id.to_string());
+        if same_boundary || no_meaningful_shrink {
+            self.consecutive_no_shrink += 1;
+            if self.consecutive_no_shrink >= AUTO_COMPACTION_NO_SHRINK_CAP {
+                self.cooldown_turns_remaining = AUTO_COMPACTION_COOLDOWN_TURNS;
+                self.consecutive_no_shrink = 0;
+                return true;
+            }
+        } else {
+            self.consecutive_no_shrink = 0;
+        }
+        false
+    }
+}
+
 impl AutoCompactionRun {
     /// Whether in-run threshold checks stay armed after this boundary
     /// outcome: a failed summary suppresses the rest of the run's checks;
@@ -378,7 +432,13 @@ impl AgentSessionEngine {
                 None => false,
             }
         };
-        if !due {
+        if !due
+            || self
+                .auto_compaction_breaker
+                .lock()
+                .expect("auto compaction breaker lock")
+                .is_cooling_down()
+        {
             return AutoCompactionRun::NotDue;
         }
         // If a prior check skipped as `TooShort` at this exact transcript
@@ -491,6 +551,17 @@ impl AgentSessionEngine {
                         }
                     }
                 }
+                let tokens_after = self
+                    .runtime
+                    .block_on(async { engine.session.estimated_context_tokens().await });
+                self.auto_compaction_breaker
+                    .lock()
+                    .expect("auto compaction breaker lock")
+                    .record_compaction(
+                        &run.result.first_kept_entry_id,
+                        run.result.tokens_before,
+                        Some(tokens_after),
+                    );
                 // TS `_scheduleAutoRefineAfterCompaction`: the compaction
                 // arms the compact-trigger review.
                 self.mark_compact_auto_refine_pending();
@@ -566,5 +637,35 @@ impl AgentSessionEngine {
             }
             _ => AutoCompactionRun::Ran,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breaker_cools_down_after_consecutive_non_shrinking_compactions() {
+        let mut breaker = AutoCompactionBreaker::default();
+        assert!(!breaker.is_cooling_down());
+
+        // A genuinely shrinking compaction keeps the breaker disarmed.
+        assert!(!breaker.record_compaction("entry-1", 200_000, Some(120_000)));
+        assert!(!breaker.is_cooling_down());
+
+        // First non-shrinking compaction (same boundary / <5% shrink) increments streak.
+        assert!(!breaker.record_compaction("entry-1", 200_000, Some(198_000)));
+        assert!(!breaker.is_cooling_down());
+
+        // Second consecutive non-shrinking compaction trips the 4-turn cooldown.
+        assert!(breaker.record_compaction("entry-1", 205_000, Some(204_000)));
+        assert!(breaker.is_cooling_down());
+
+        for _ in 0..3 {
+            breaker.note_turn_completed();
+            assert!(breaker.is_cooling_down());
+        }
+        breaker.note_turn_completed();
+        assert!(!breaker.is_cooling_down());
     }
 }
