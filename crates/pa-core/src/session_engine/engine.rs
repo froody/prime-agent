@@ -376,6 +376,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // Captured before `settings` moves into the resource loader: the
     // compaction budget and the auto-refine gates.
     let compaction_settings = settings.settings().compaction.clone().unwrap_or_default();
+    let goal_max_continuations = settings.get_goal_max_continuations();
     let repack_intervals = settings
         .settings()
         .observation_pack_repack_intervals
@@ -1180,7 +1181,11 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let goal_driver = wiring.runtime.goal_driver().clone();
     // Each row the session's durable store appends that bills a model call
     // outside the agent loop charges the running goal and telemetry run.
-    let charge_goal = goal_driver.lock().await.billed_row_recorder();
+    let charge_goal = {
+        let mut driver = goal_driver.lock().await;
+        driver.set_max_continuations(goal_max_continuations);
+        driver.billed_row_recorder()
+    };
     let charge_run = telemetry.clone();
     wiring
         .usage_store

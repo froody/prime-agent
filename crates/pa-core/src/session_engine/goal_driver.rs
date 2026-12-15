@@ -5,11 +5,12 @@
 use pa_types::session::CustomMessage;
 
 use crate::goals::{
-    create_goal_context_message, empty_goal_state, goal_token_delta_for_usage,
-    normalize_goal_state, validate_goal_budget, validate_goal_objective, GoalContextKind,
-    GoalState, GoalStatus, GOAL_STATE_CUSTOM_TYPE,
+    create_goal_context_message, empty_goal_state, goal_usage_tokens, normalize_goal_state,
+    validate_goal_budget, validate_goal_objective, GoalContextKind, GoalState, GoalStatus,
+    GOAL_STATE_CUSTOM_TYPE,
 };
 use crate::session::manager::SessionManager;
+use crate::settings::types::DEFAULT_MAX_GOAL_CONTINUATIONS;
 
 /// The goal-state reload rule at a branch rebuild: a summary rebuild
 /// continues the same timeline; a plain branch move is time travel.
@@ -55,6 +56,13 @@ pub struct GoalDriver {
     /// just-settled turn produced no output arms the backoff window and at
     /// the cap finishes the goal. In-memory only.
     no_progress_streak: u32,
+    /// Consecutive `[goal: continuation]` turns that finished with zero tool calls.
+    idle_continuation_streak: u32,
+    /// Maximum `[goal: continuation]` turns allowed per active window before
+    /// auto-pausing; `None` disables the cap.
+    max_continuations: Option<u32>,
+    /// `state.continuations_used` at the start or latest resume of this goal.
+    continuation_window_start: u64,
     no_progress_backoff_until_ms: u64,
     /// The quota-park refusal window (in-memory; separate so no probe
     /// wake is ever scheduled into a parked session).
@@ -83,7 +91,8 @@ pub use progress::{terminal_provider_failure, turn_produced_no_output};
 pub use progress::{
     CONTINUATION_NO_PROGRESS_CAP_REASON, GOAL_BACKGROUND_SKIP_WAKE_CRON_LABEL,
     GOAL_BACKGROUND_SKIP_WAKE_MARKER_TEXT, GOAL_BACKGROUND_SKIP_WINDOW_MS,
-    GOAL_BACKOFF_WAKE_CRON_LABEL, GOAL_BACKOFF_WAKE_MARKER_TEXT,
+    GOAL_BACKOFF_WAKE_CRON_LABEL, GOAL_BACKOFF_WAKE_MARKER_TEXT, IDLE_CONTINUATION_PAUSE_CAP,
+    IDLE_CONTINUATION_PAUSE_REASON,
 };
 
 impl GoalDriver {
@@ -95,11 +104,19 @@ impl GoalDriver {
             owed_continuation_for_rlm_work: false,
             pending_continuation: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             no_progress_streak: 0,
+            idle_continuation_streak: 0,
+            max_continuations: Some(DEFAULT_MAX_GOAL_CONTINUATIONS),
+            continuation_window_start: 0,
             no_progress_backoff_until_ms: 0,
             parked_refusal_until_ms: 0,
             counted_no_progress_turn_ms: None,
             billed_tokens: std::sync::Arc::default(),
         }
+    }
+
+    /// Configure the per-window continuation cap (`None` disables the cap).
+    pub fn set_max_continuations(&mut self, max_continuations: Option<u32>) {
+        self.max_continuations = max_continuations.filter(|&cap| cap > 0);
     }
 
     /// Rehydrate from the session branch's latest persisted entry: an `active`
@@ -157,6 +174,8 @@ impl GoalDriver {
                 // The adopted goal's own durable streak applies; the backoff
                 // window does not survive the move.
                 self.no_progress_streak = reloaded.no_progress_streak.unwrap_or(0);
+                self.idle_continuation_streak = 0;
+                self.continuation_window_start = reloaded.continuations_used;
                 self.no_progress_backoff_until_ms = 0;
                 self.parked_refusal_until_ms = 0;
                 self.counted_no_progress_turn_ms = reloaded.no_progress_turn_ms;
@@ -195,6 +214,8 @@ impl GoalDriver {
         // The no-progress streak is durable (a restart cannot reset it
         // and un-cap a degenerate loop); the backoff window is not.
         self.no_progress_streak = self.state.no_progress_streak.unwrap_or(0);
+        self.idle_continuation_streak = 0;
+        self.continuation_window_start = self.state.continuations_used;
         self.no_progress_backoff_until_ms = 0;
         self.parked_refusal_until_ms = 0;
         self.counted_no_progress_turn_ms = self.state.no_progress_turn_ms;
@@ -262,10 +283,14 @@ impl GoalDriver {
         let previous_pending = self.pending_continuation();
         self.owed_continuation_for_rlm_work = false;
         let previous_streak = self.no_progress_streak;
+        let previous_idle_streak = self.idle_continuation_streak;
+        let previous_window_start = self.continuation_window_start;
         let previous_backoff = self.no_progress_backoff_until_ms;
         let previous_parked = self.parked_refusal_until_ms;
         let previous_counted = self.counted_no_progress_turn_ms;
         self.no_progress_streak = 0;
+        self.idle_continuation_streak = 0;
+        self.continuation_window_start = 0;
         self.no_progress_backoff_until_ms = 0;
         self.parked_refusal_until_ms = 0;
         self.counted_no_progress_turn_ms = None;
@@ -276,6 +301,8 @@ impl GoalDriver {
             self.accounted_messages = previous_accounted;
             self.owed_continuation_for_rlm_work = previous_owed;
             self.no_progress_streak = previous_streak;
+            self.idle_continuation_streak = previous_idle_streak;
+            self.continuation_window_start = previous_window_start;
             self.no_progress_backoff_until_ms = previous_backoff;
             self.parked_refusal_until_ms = previous_parked;
             self.counted_no_progress_turn_ms = previous_counted;
@@ -337,7 +364,7 @@ impl GoalDriver {
         let billed_tokens = std::sync::Arc::clone(&self.billed_tokens);
         move |usage| {
             billed_tokens.fetch_add(
-                goal_token_delta_for_usage(usage.input as i64, usage.output as i64),
+                goal_usage_tokens(usage),
                 std::sync::atomic::Ordering::SeqCst,
             );
         }
@@ -370,8 +397,7 @@ impl GoalDriver {
         let billed_tokens = self
             .billed_tokens
             .swap(0, std::sync::atomic::Ordering::SeqCst);
-        let token_delta =
-            goal_token_delta_for_usage(usage.input as i64, usage.output as i64) + billed_tokens;
+        let token_delta = goal_usage_tokens(usage).saturating_add(billed_tokens);
         let next_goal = GoalState {
             tokens_used: self.state.tokens_used + token_delta,
             ..self.state.clone()
@@ -443,6 +469,8 @@ impl GoalDriver {
         }
         // The deferral drops after the durable write: a failed persist
         // keeps the previous goal's deferral as it was.
+        self.idle_continuation_streak = 0;
+        self.no_progress_backoff_until_ms = 0;
         self.owed_continuation_for_rlm_work = false;
         self.continuation_consumed();
         Ok(())
@@ -489,6 +517,9 @@ impl GoalDriver {
             },
         )?;
         if next_status == GoalStatus::Active {
+            self.idle_continuation_streak = 0;
+            self.continuation_window_start = self.state.continuations_used;
+            self.no_progress_backoff_until_ms = 0;
             // Calls billed while the goal was paused never charge it.
             self.billed_tokens
                 .store(0, std::sync::atomic::Ordering::SeqCst);
@@ -608,6 +639,19 @@ impl GoalDriver {
         // continuation blocks every further mint — never duplicates.
         if self.pending_continuation() {
             return Ok(None);
+        }
+        if let Some(cap) = self.max_continuations {
+            let used_in_window = self
+                .state
+                .continuations_used
+                .saturating_sub(self.continuation_window_start);
+            if used_in_window >= u64::from(cap) {
+                self.pause(
+                    session,
+                    &format!("Paused after reaching {cap} goal continuations; resume to continue"),
+                )?;
+                return Ok(None);
+            }
         }
         self.set_state(
             session,

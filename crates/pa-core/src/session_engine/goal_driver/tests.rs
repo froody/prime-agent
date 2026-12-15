@@ -1419,3 +1419,153 @@ fn pending_continuation_never_re_arms() {
     driver.clear(&mut session).unwrap();
     assert!(!driver.pending_continuation());
 }
+
+#[test]
+fn toolless_continuation_turns_auto_pause_at_cap() {
+    let mut session = persisted_session();
+    let mut driver = GoalDriver::new();
+    let state = driver
+        .start(&mut session, "wait for peer reply", None)
+        .unwrap();
+    let start_msg = crate::goals::create_goal_context_message(
+        &state,
+        crate::goals::GoalContextKind::Continuation,
+        &[],
+    )
+    .unwrap();
+    session
+        .append_custom_message(
+            &start_msg.custom_type,
+            start_msg.content,
+            start_msg.display,
+            start_msg.details,
+        )
+        .unwrap();
+    let base_ts = driver.state().created_at.unwrap_or(0) as i64;
+
+    // Initial `/goal` start turn (`continuationsUsed == 0`) is never an idle strike.
+    let start_turn = test_progress_turn(base_ts + 500);
+    let cont1 = driver
+        .next_continuation_message(&mut session, Some(&start_turn))
+        .unwrap()
+        .expect("start turn mints continuation 1");
+    session
+        .append_custom_message(
+            &cont1.custom_type,
+            cont1.content,
+            cont1.display,
+            cont1.details,
+        )
+        .unwrap();
+    driver.continuation_consumed();
+
+    // Strikes 1 and 2 still mint so brief text-only reasoning turns keep flowing.
+    let turn1 = test_progress_turn(base_ts + 1_000);
+    let cont2 = driver
+        .next_continuation_message(&mut session, Some(&turn1))
+        .unwrap()
+        .expect("strike 1 mints continuation 2");
+    session
+        .append_custom_message(
+            &cont2.custom_type,
+            cont2.content,
+            cont2.display,
+            cont2.details,
+        )
+        .unwrap();
+    driver.continuation_consumed();
+
+    let turn2 = test_progress_turn(base_ts + 2_000);
+    let cont3 = driver
+        .next_continuation_message(&mut session, Some(&turn2))
+        .unwrap()
+        .expect("strike 2 mints continuation 3");
+    session
+        .append_custom_message(
+            &cont3.custom_type,
+            cont3.content,
+            cont3.display,
+            cont3.details,
+        )
+        .unwrap();
+    driver.continuation_consumed();
+
+    // Strike 3: third consecutive tool-less minted continuation auto-pauses the goal.
+    let turn3 = test_progress_turn(base_ts + 3_000);
+    assert!(driver
+        .next_continuation_message(&mut session, Some(&turn3))
+        .unwrap()
+        .is_none());
+    assert_eq!(driver.state().status, GoalStatus::Paused);
+    assert_eq!(
+        driver.state().last_reason.as_deref(),
+        Some(IDLE_CONTINUATION_PAUSE_REASON)
+    );
+}
+
+#[test]
+fn continuation_cap_pauses_goal_and_resume_opens_fresh_window() {
+    let mut session = persisted_session();
+    let mut driver = GoalDriver::new();
+    driver.set_max_continuations(Some(2));
+    driver.start(&mut session, "bounded work", None).unwrap();
+
+    for expected in 1..=2 {
+        let msg = driver
+            .next_continuation_message(&mut session, None)
+            .unwrap();
+        assert!(msg.is_some());
+        assert_eq!(driver.state().continuations_used, expected);
+        driver.continuation_consumed();
+    }
+
+    // Third mint hits the cap and pauses the goal.
+    assert!(driver
+        .next_continuation_message(&mut session, None)
+        .unwrap()
+        .is_none());
+    assert_eq!(driver.state().status, GoalStatus::Paused);
+    assert!(driver
+        .state()
+        .last_reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("2 goal continuations"));
+
+    // Resuming opens a fresh 2-continuation window.
+    assert!(driver.resume(&mut session).unwrap().is_some());
+    assert_eq!(driver.state().status, GoalStatus::Active);
+    for expected in 3..=4 {
+        assert!(driver
+            .next_continuation_message(&mut session, None)
+            .unwrap()
+            .is_some());
+        assert_eq!(driver.state().continuations_used, expected);
+        driver.continuation_consumed();
+    }
+    assert!(driver
+        .next_continuation_message(&mut session, None)
+        .unwrap()
+        .is_none());
+    assert_eq!(driver.state().status, GoalStatus::Paused);
+}
+
+#[test]
+fn account_usage_charges_cache_write_tokens() {
+    let mut session = persisted_session();
+    let mut driver = GoalDriver::new();
+    driver
+        .start(&mut session, "respect cache write budget", Some(1_000))
+        .unwrap();
+
+    let mut billed = usage(100, 50);
+    billed.cache_read = 50_000;
+    billed.cache_write = 900;
+    billed.total_tokens = 51_050;
+    let outcome = driver
+        .record_assistant_usage(&mut session, "msg-1", &billed)
+        .unwrap();
+    assert_eq!(outcome, UsageOutcome::BudgetReached);
+    assert_eq!(driver.state().tokens_used, 1_050);
+    assert_eq!(driver.state().status, GoalStatus::BudgetLimited);
+}

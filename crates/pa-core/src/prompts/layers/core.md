@@ -176,6 +176,7 @@ In goal mode prime-agent helps an agent stay on track until a task is fully fini
 
 - `goal.create(objective: str, token_budget: int | None = None) -> dict`: create goal and return goal state
 - `goal.get() -> dict`: get goal status (only one goal can be active at a time)
+- `goal.pause(reason: str | None = None) -> dict`: pause an active goal while waiting on an external reply or scheduled heartbeat
 - `goal.complete() -> dict`: mark goal as completed and get final goal status
 
 ## Heartbeat

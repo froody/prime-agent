@@ -241,12 +241,13 @@ impl AgentSessionEngine {
     }
 
     /// Whether unsettled RLM child work holds the boundary: any admitted
-    /// child run without a terminal state.
+    /// child run without a terminal state, or any previously settled direct
+    /// child currently busy handling follow-up work.
     pub(crate) async fn has_unsettled_rlm_work(&self) -> bool {
         let Some(children) = self.children.clone() else {
             return false;
         };
-        children.any_running().await
+        children.has_busy_children().await
     }
 
     /// The count of live background work: detached cells awaiting their

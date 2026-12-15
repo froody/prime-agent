@@ -100,10 +100,15 @@ impl AgentSessionEngine {
             match turn {
                 TurnResult::Message(_assistant) => {
                     // A settled non-error turn resets the overflow state and
-                    // clears the recorded turn error: the reply answers for
-                    // whatever failed before it.
+                    // clears the recorded turn error (the reply answers for
+                    // whatever failed before it), and advances any
+                    // threshold-compaction non-shrinkage cooldown.
                     self.reset_overflow_recovery();
                     self.clear_turn_error();
+                    self.auto_compaction_breaker
+                        .lock()
+                        .expect("auto compaction breaker lock")
+                        .note_turn_completed();
                     // A parked session that completes a model call has its quota back:
                     // clear the park and resume; an early success queues a marker so the
                     // interrupted task continues.

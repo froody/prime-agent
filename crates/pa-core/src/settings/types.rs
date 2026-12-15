@@ -340,6 +340,19 @@ pub struct AgentInboxSettings {
     pub burst_window_ms: Option<u64>,
 }
 
+/// `goals` (thread-goal continuation safety bounds): `maxContinuations` caps
+/// how many `[goal: continuation]` turns fire before the goal auto-pauses
+/// (default 50; `0` disables the cap).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalSettings {
+    pub max_continuations: Option<u32>,
+}
+
+/// The default maximum `[goal: continuation]` turns per active window before
+/// auto-pausing to prevent unattended loops.
+pub const DEFAULT_MAX_GOAL_CONTINUATIONS: u32 = 50;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetrySettings {
@@ -399,6 +412,7 @@ pub struct Settings {
     pub follow_up_mode: Option<QueueModeSetting>,
     pub theme: Option<String>,
     pub compaction: Option<CompactionSettings>,
+    pub goals: Option<GoalSettings>,
     pub auto_refine: Option<AutoRefineSettings>,
     /// Master switch for harness creation and context loading; unset preserves enabled behavior.
     pub harness_refinements: Option<bool>,

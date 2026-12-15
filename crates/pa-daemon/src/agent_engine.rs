@@ -365,6 +365,10 @@ pub struct AgentSessionEngine {
     /// Turn-boundary runs and the prompt-route `/compact` register their controller here;
     /// [`SessionEngine::abort_auto_compaction`] aborts whatever holds it.
     pub(crate) auto_compaction_abort: std::sync::Mutex<Option<std::sync::Arc<AbortController>>>,
+    /// Circuit breaker that pauses threshold auto-compaction for a few turns
+    /// after consecutive compactions fail to reduce context size.
+    pub(crate) auto_compaction_breaker:
+        std::sync::Mutex<crate::auto_compaction::AutoCompactionBreaker>,
     /// The model-allowlist refusal telemetry, shared with the RLM children
     /// host (one lazily-built client per worker).
     pub(crate) model_refusal_telemetry:
