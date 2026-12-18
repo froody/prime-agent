@@ -302,6 +302,16 @@ impl AgentSession {
         }
         aux_rows.extend(self.take_next_turn_rows().await);
         aux_rows.extend(self.chisle_turn_row().await);
+        if let Some(chisle) = &self.chisle {
+            let messages = self.agent.state().await.messages;
+            if let Some(nudge) =
+                chisle.resume_nudge_row(&messages, crate::session_engine::refine::now_millis())
+            {
+                if let Some(row) = session_message_to_loop(&SessionAgentMessage::Custom(nudge)) {
+                    aux_rows.push(row);
+                }
+            }
+        }
         let mut prompt_messages = aux_rows.clone();
         prompt_messages.push(user_prompt_message(&normalized, &images));
         // Each batched action contributes its user row after the

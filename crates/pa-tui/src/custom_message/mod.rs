@@ -76,6 +76,8 @@ pub const MODEL_PROMPT_ERROR_CUSTOM_TYPE: &str = "model_prompt_error";
 pub const SKILL_PROBLEMS_CUSTOM_TYPE: &str = "skill_problems";
 /// Wire twin of `pa_core::session_engine::model_resolution_notice::MODEL_RESOLUTION_WARNING_CUSTOM_TYPE`.
 pub const MODEL_RESOLUTION_WARNING_CUSTOM_TYPE: &str = "model_resolution_warning";
+/// Wire twin of `pa_core::chisle::session::RESUME_NUDGE_CUSTOM_TYPE`.
+pub const CHISLE_RESUME_NUDGE_CUSTOM_TYPE: &str = "chisle_resume_nudge";
 
 /// The shared summary-line label.
 pub(crate) const AGENT_MESSAGE_LABEL: &str = "Agent message";
@@ -213,7 +215,8 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
         }
         MODEL_PROMPT_ERROR_CUSTOM_TYPE
         | SKILL_PROBLEMS_CUSTOM_TYPE
-        | MODEL_RESOLUTION_WARNING_CUSTOM_TYPE => vec![ChatEntry::Status {
+        | MODEL_RESOLUTION_WARNING_CUSTOM_TYPE
+        | CHISLE_RESUME_NUDGE_CUSTOM_TYPE => vec![ChatEntry::Status {
             text: content,
             kind: crate::chat::StatusKind::Warning,
         }],

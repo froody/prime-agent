@@ -28,8 +28,13 @@ pub const RULES_CUSTOM_TYPE: &str = "chisle_rules";
 pub const DISABLED_CUSTOM_TYPE: &str = "chisle_disabled";
 /// Non-context session entry recording the mode, so a resumed session keeps it.
 pub const MODE_ENTRY_TYPE: &str = "chisle_mode";
+/// Display-only warning shown once after a long idle break with large context;
+/// dropped by `convert_to_llm` so nothing reaches the model.
+pub const RESUME_NUDGE_CUSTOM_TYPE: &str = "chisle_resume_nudge";
 const DISABLED_TEXT: &str =
     "CHISLE DISABLED. Ignore only Chisle style and efficiency-ladder instructions.";
+const RESUME_IDLE_MS: u64 = 60 * 60 * 1_000;
+const RESUME_MIN_CONTEXT: u64 = 150_000;
 const SPILL_DIR: &str = "chisle-spill";
 const SPILL_KEEP: usize = 40;
 
@@ -117,6 +122,74 @@ impl ChisleSession {
             display: false,
             details: None,
             timestamp: now_millis(),
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    /// Display-only nudge when resuming a large session (`>= 150k` context)
+    /// after the prompt cache has expired (`> 60 min` idle). Returns `None`
+    /// while Chisle is off, the cache is warm, context is small, or a nudge
+    /// was already emitted after the newest assistant turn.
+    pub(crate) fn resume_nudge_row(
+        &self,
+        messages: &[AgentMessage],
+        now_ms: u64,
+    ) -> Option<CustomMessage> {
+        if !self.is_active() {
+            return None;
+        }
+        let assistant = messages.iter().rev().find_map(|message| match message {
+            AgentMessage::Custom(custom)
+                if custom
+                    .payload
+                    .get("customType")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(RESUME_NUDGE_CUSTOM_TYPE) =>
+            {
+                Some(None)
+            }
+            AgentMessage::Standard(Message::Assistant(assistant)) => {
+                if assistant.model == "<synthetic>"
+                    || matches!(
+                        assistant.stop_reason,
+                        pa_agent::types::StopReason::Aborted | pa_agent::types::StopReason::Error
+                    )
+                {
+                    return None;
+                }
+                let context = assistant
+                    .usage
+                    .input
+                    .saturating_add(assistant.usage.cache_write)
+                    .saturating_add(assistant.usage.cache_read);
+                (context > 0).then_some(Some((assistant.timestamp, context)))
+            }
+            AgentMessage::Standard(_) | AgentMessage::Custom(_) => None,
+        })??;
+        let (last_timestamp, context) = assistant;
+        let last_timestamp = u64::try_from(last_timestamp).ok()?;
+        let idle_ms = now_ms.checked_sub(last_timestamp)?;
+        if idle_ms <= RESUME_IDLE_MS || context < RESUME_MIN_CONTEXT {
+            return None;
+        }
+        let mins = (idle_ms + 30_000) / 60_000;
+        let gap = if mins < 120 {
+            format!("{mins} min")
+        } else if mins < 2_880 {
+            format!("{} h", (mins + 30) / 60)
+        } else {
+            format!("{} days", (mins + 720) / 1_440)
+        };
+        let approx_k = (context + 500) / 1_000;
+        let text = format!(
+            "chisle: {gap} idle, so the prompt cache has expired. This turn re-sends the whole              ~{approx_k}k-token context and every later turn re-reads it.              Run /compact to continue from a summary, or /clear if this is a new task."
+        );
+        Some(CustomMessage {
+            custom_type: RESUME_NUDGE_CUSTOM_TYPE.to_string(),
+            content: pa_types::ai::UserContent::Text(text),
+            display: true,
+            details: None,
+            timestamp: now_ms,
             rest: serde_json::Map::default(),
         })
     }

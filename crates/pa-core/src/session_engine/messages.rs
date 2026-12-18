@@ -507,6 +507,7 @@ pub(crate) fn is_bookkeeping_custom_type(custom_type: &str) -> bool {
             | crate::prompts::model_prompts::MODEL_PROMPT_ERROR_CUSTOM_TYPE
             | super::skill_problems_notice::SKILL_PROBLEMS_CUSTOM_TYPE
             | super::model_resolution_notice::MODEL_RESOLUTION_WARNING_CUSTOM_TYPE
+            | crate::chisle::session::RESUME_NUDGE_CUSTOM_TYPE
     )
 }
 

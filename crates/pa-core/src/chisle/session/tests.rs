@@ -215,3 +215,104 @@ fn spill_accepts_symlinked_artifact_root_but_rejects_symlinks_inside_spill_dir()
     assert_eq!(bad_chisle.spill("bash", "blocked"), None);
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
+
+fn assistant_turn(model: &str, timestamp: u64, context_tokens: u64) -> AgentMessage {
+    let input = 5.min(context_tokens);
+    let cache_write = 1_000.min(context_tokens.saturating_sub(input));
+    let cache_read = context_tokens.saturating_sub(input + cache_write);
+    AgentMessage::Standard(Message::Assistant(
+        serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": [],
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "model": model,
+            "usage": {
+                "input": input,
+                "output": 50,
+                "cacheRead": cache_read,
+                "cacheWrite": cache_write,
+                "totalTokens": context_tokens + 50,
+                "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0 }
+            },
+            "stopReason": "stop",
+            "timestamp": timestamp,
+        }))
+        .unwrap(),
+    ))
+}
+
+#[test]
+fn resume_nudge_warns_after_idle_break_with_large_context_and_never_reaches_model() {
+    let chisle = session(None);
+    let now_ms = 1_800_000_000_000u64;
+    let three_hours_ago = now_ms - 180 * 60_000;
+    let messages = vec![assistant_turn("claude-opus-4-6", three_hours_ago, 480_000)];
+
+    let nudge = chisle
+        .resume_nudge_row(&messages, now_ms)
+        .expect("big context after expired cache warns");
+    assert_eq!(nudge.custom_type, RESUME_NUDGE_CUSTOM_TYPE);
+    assert!(nudge.display);
+    let pa_types::ai::UserContent::Text(ref text) = nudge.content else {
+        panic!("expected text nudge");
+    };
+    assert!(text.contains("3 h idle"));
+    assert!(text.contains("~480k-token context"));
+    assert!(text.contains("/compact"));
+    assert!(text.contains("/clear"));
+
+    // Display-only bookkeeping: `convert_to_llm` drops the row so nothing reaches the model.
+    assert!(crate::session_engine::messages::convert_to_llm(&[
+        pa_types::session::AgentMessage::Custom(nudge)
+    ])
+    .is_empty());
+
+    // Minute and day gap formatting.
+    let mins_msg = vec![assistant_turn(
+        "claude-opus-4-6",
+        now_ms - 75 * 60_000,
+        200_000,
+    )];
+    let pa_types::ai::UserContent::Text(mins_text) =
+        chisle.resume_nudge_row(&mins_msg, now_ms).unwrap().content
+    else {
+        panic!("expected text");
+    };
+    assert!(mins_text.contains("75 min idle"));
+
+    let days_msg = vec![assistant_turn(
+        "claude-opus-4-6",
+        now_ms - 3 * 24 * 3_600_000,
+        200_000,
+    )];
+    let pa_types::ai::UserContent::Text(days_text) =
+        chisle.resume_nudge_row(&days_msg, now_ms).unwrap().content
+    else {
+        panic!("expected text");
+    };
+    assert!(days_text.contains("3 days idle"));
+
+    // Silent when warm, small, synthetic, already nudged, or Chisle off.
+    let warm = vec![assistant_turn(
+        "claude-opus-4-6",
+        now_ms - 20 * 60_000,
+        480_000,
+    )];
+    assert!(chisle.resume_nudge_row(&warm, now_ms).is_none());
+
+    let small = vec![assistant_turn("claude-opus-4-6", three_hours_ago, 60_000)];
+    assert!(chisle.resume_nudge_row(&small, now_ms).is_none());
+
+    let synthetic = vec![assistant_turn("<synthetic>", three_hours_ago, 480_000)];
+    assert!(chisle.resume_nudge_row(&synthetic, now_ms).is_none());
+
+    let already_nudged = vec![
+        assistant_turn("claude-opus-4-6", three_hours_ago, 480_000),
+        custom_row(RESUME_NUDGE_CUSTOM_TYPE),
+    ];
+    assert!(chisle.resume_nudge_row(&already_nudged, now_ms).is_none());
+
+    chisle.set_mode(Mode::Off);
+    assert!(chisle.resume_nudge_row(&messages, now_ms).is_none());
+}
