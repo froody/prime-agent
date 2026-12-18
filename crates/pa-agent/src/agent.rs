@@ -417,6 +417,7 @@ struct AgentInner {
     tool_execution: ToolExecutionMode,
     tool_progress: ToolProgressCadence,
     on_run_start: Option<crate::agent_loop::OnRunStartFn>,
+    live_steer: crate::stream::LiveSteerHandle,
 }
 
 impl AgentInner {
@@ -647,6 +648,7 @@ impl AgentInner {
         config.before_tool_call.clone_from(&self.before_tool_call);
         config.after_tool_call.clone_from(&self.after_tool_call);
         config.after_model_call.clone_from(&self.after_model_call);
+        config.live_steer = Some(self.live_steer.clone());
         config
     }
 
@@ -908,8 +910,15 @@ impl Agent {
                 .unwrap_or(ToolExecutionMode::Parallel),
             tool_progress: options.tool_progress.unwrap_or_default(),
             on_run_start: options.on_run_start,
+            live_steer: crate::stream::LiveSteerHandle::new(),
         });
         Agent { inner }
+    }
+
+    /// Live mid-response steer handle bound to this agent's active stream.
+    #[must_use]
+    pub fn live_steer(&self) -> crate::stream::LiveSteerHandle {
+        self.inner.live_steer.clone()
     }
 
     fn from_inner(inner: Arc<AgentInner>) -> Self {

@@ -1647,6 +1647,21 @@ impl SessionEngine for AgentSessionEngine {
         self.abort_kernel_user_execution();
     }
 
+    fn try_steer_live(
+        &self,
+        input: String,
+    ) -> pa_agent::BoxFut<'static, pa_agent::stream::LiveSteerOutcome> {
+        let Some(live_steer) = self
+            .built_handles()
+            .map(|handles| handles.turn_agent.live_steer())
+        else {
+            return Box::pin(std::future::ready(
+                pa_agent::stream::LiveSteerOutcome::Fallback,
+            ));
+        };
+        Box::pin(async move { live_steer.try_steer(input).await })
+    }
+
     /// The scoped idle cancel: stop ONLY a detached (backgrounded) kernel
     /// cell. The queues, the running turn, and attached work stay exactly as
     /// they are; a session without a detached cell answers `false` and

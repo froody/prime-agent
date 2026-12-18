@@ -14,7 +14,9 @@ use crate::providers::openai_codex_responses::websocket::{
     ContinuationState, WorkerCommand, SESSION_WEBSOCKET_CACHE_TTL_MS,
 };
 
-pub use crate::providers::openai_codex_responses::websocket::WebSocketDebugStats;
+pub use crate::providers::openai_codex_responses::websocket::{
+    ActiveWebSocketSteer, WebSocketDebugStats,
+};
 
 pub struct CachedConnection {
     /// Command channel to the connection's worker task.
@@ -32,6 +34,7 @@ pub struct SessionState {
     pub connections: HashMap<String, CachedConnection>,
     pub stats: HashMap<String, WebSocketDebugStats>,
     pub sse_fallback_sessions: HashSet<String>,
+    pub active_steers: HashMap<String, (u64, ActiveWebSocketSteer)>,
 }
 
 pub fn session_state() -> &'static Mutex<SessionState> {

@@ -519,6 +519,10 @@ impl ModelStream for ObservedStream {
         self.on_reply = None;
         self.inner.close();
     }
+
+    fn live_steer(&self) -> Option<pa_agent::stream::LiveSteerFn> {
+        self.inner.live_steer()
+    }
 }
 
 #[cfg(test)]

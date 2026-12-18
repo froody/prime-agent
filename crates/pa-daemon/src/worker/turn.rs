@@ -506,6 +506,37 @@ impl TurnRunner {
                 }
             })
         };
+        // Watch `core.steering` while the turn streams and attempt live
+        // mid-response steering (e.g. OpenAI Responses WebSocket `response.steer`).
+        // Accepted steers leave `core.steering` immediately; rejected or
+        // unsupported steers stay queued for the next-step boundary.
+        let live_steer_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let live_steer_stop_notify = Arc::new(Notify::new());
+        let live_steer_watcher = {
+            let stop = Arc::clone(&live_steer_stop);
+            let stop_notify = Arc::clone(&live_steer_stop_notify);
+            let engine = Arc::clone(&engine);
+            let core = Arc::clone(&self.core);
+            let events = self.events.clone();
+            let coalescer = Arc::clone(&coalescer);
+            let work_notify = Arc::clone(&self.work_notify);
+            let recovery = Arc::clone(&self.recovery);
+            let prompt_admissions = self.prompt_admissions.clone();
+            tokio::spawn(async move {
+                watch_live_steer(
+                    stop,
+                    stop_notify,
+                    engine,
+                    core,
+                    events,
+                    coalescer,
+                    work_notify,
+                    recovery,
+                    prompt_admissions,
+                )
+                .await;
+            })
+        };
         let engine = engine.clone();
         let core = Arc::clone(&self.core);
         let events = self.events.clone();
@@ -1296,6 +1327,9 @@ impl TurnRunner {
             held_run_end
         });
         let held_run_end = turn.await.ok().flatten();
+        live_steer_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        live_steer_stop_notify.notify_waiters();
+        let _ = live_steer_watcher.await;
         let accepted_rows = accepted_prefix.load(std::sync::atomic::Ordering::SeqCst);
         // The emit path is joined: a stale parked partial must not
         // surface after the settle events.
@@ -1512,6 +1546,138 @@ impl TurnRunner {
     }
 }
 
+fn is_live_steer_eligible(item: &QueuedItem) -> bool {
+    item.custom_message.is_none()
+        && item.images.is_empty()
+        && item.agent_message.is_none()
+        && item.queue_key.is_none()
+        && !item.message.trim().is_empty()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn watch_live_steer(
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop_notify: Arc<Notify>,
+    engine: Arc<dyn SessionEngine>,
+    core: Arc<std::sync::Mutex<SessionCore>>,
+    events: Arc<EventPump>,
+    coalescer: Arc<crate::streaming::TurnStreamCoalescer>,
+    work_notify: Arc<super::WorkNotify>,
+    recovery: Arc<std::sync::Mutex<Option<WorkerRecoveryJournal>>>,
+    prompt_admissions: crate::prompt_admission::WorkerAdmissions,
+) {
+    let mut fallback_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    loop {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let candidate = {
+            let core = core.lock().unwrap();
+            let mut remaining = fallback_counts.clone();
+            core.steering
+                .iter()
+                .filter(|item| is_live_steer_eligible(item))
+                .find_map(|item| {
+                    if let Some(count) = remaining.get_mut(&item.message) {
+                        if *count > 0 {
+                            *count -= 1;
+                            return None;
+                        }
+                    }
+                    Some(item.message.clone())
+                })
+        };
+        let Some(text) = candidate else {
+            tokio::select! {
+                () = stop_notify.notified() => break,
+                () = work_notify.live_steer_notified() => continue,
+            }
+        };
+        match engine.try_steer_live(text.clone()).await {
+            pa_agent::stream::LiveSteerOutcome::Accepted => {
+                let removed = {
+                    let mut guard = core.lock().unwrap();
+                    let pos = guard
+                        .steering
+                        .iter()
+                        .position(|item| is_live_steer_eligible(item) && item.message == text);
+                    pos.and_then(|idx| guard.steering.remove(idx)).map(|item| {
+                        if let Some(id) = item.admission_id.as_deref() {
+                            prompt_admissions.clear(id);
+                        }
+                        let user_message = json!({
+                            "role": "user",
+                            "content": item.message,
+                            "timestamp": crate::util::now_ms(),
+                        });
+                        if let Some(store) = guard.store.as_mut() {
+                            let _ =
+                                store.persist_entry("message", json!({ "message": user_message }));
+                        }
+                        let snapshot = session_snapshot(&guard);
+                        guard.last_action_snapshot = Some(snapshot.clone());
+                        let active_session_id = guard.active_session_id.clone();
+                        let generation = guard.generation.clone();
+                        let frames = [
+                            json!({ "type": "message_start", "message": user_message }),
+                            json!({ "type": "message_end", "message": user_message }),
+                            json!({ "type": "session_action_update", "actions": snapshot }),
+                        ];
+                        let payloads: Vec<Vec<u8>> = frames
+                            .into_iter()
+                            .filter_map(|event| {
+                                let sequence = guard.last_event_sequence + 1;
+                                guard.last_event_sequence = sequence;
+                                let meta = create_daemon_event_meta(
+                                    &active_session_id,
+                                    sequence,
+                                    None,
+                                    Some(&generation),
+                                );
+                                serde_json::to_vec(&DaemonOutbound::SessionEvent {
+                                    active_session_id: active_session_id.clone(),
+                                    event,
+                                    meta: Some(meta),
+                                    rest: Map::default(),
+                                })
+                                .ok()
+                            })
+                            .collect();
+                        (item.done, payloads)
+                    })
+                };
+                if let Some((done, payloads)) = removed {
+                    let _ = coalescer.flush_pending(&events);
+                    for payload in payloads {
+                        events.send(OutboundFrame::session_event(payload));
+                    }
+                    checkpoint_queue_recovery(
+                        &recovery,
+                        &core,
+                        QueueCheckpoint::Admitted {
+                            operation: "live_steer",
+                        },
+                    );
+                    if let Some(done) = done {
+                        match done {
+                            TurnWaiter::Settled(tx) => {
+                                let _ = tx.send(TurnSettle::Completed);
+                            }
+                            TurnWaiter::Started(tx) => {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                }
+            }
+            pa_agent::stream::LiveSteerOutcome::Fallback => {
+                *fallback_counts.entry(text).or_insert(0) += 1;
+            }
+        }
+    }
+}
+
 /// The compaction cut budget the engine ran with: the durable boundary
 /// re-cut in the turn callback must pin the same cut.
 fn keep_recent_tokens(cwd: &str, agent_dir: &std::path::Path) -> u64 {
@@ -1522,4 +1688,209 @@ fn keep_recent_tokens(cwd: &str, agent_dir: &std::path::Path) -> u64 {
         .unwrap_or_default()
         .keep_recent_tokens
         .unwrap_or(pa_core::session_engine::compaction::DEFAULT_KEEP_RECENT_TOKENS)
+}
+
+#[cfg(test)]
+mod live_steer_tests {
+    use super::*;
+    use crate::worker::queue::{QueuePriority, TurnPolicy};
+
+    struct SteerStubEngine {
+        outcome: pa_agent::stream::LiveSteerOutcome,
+        received: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SessionEngine for SteerStubEngine {
+        fn run_prompt(
+            &self,
+            _prompt_index: usize,
+            _request: PromptRequest,
+            _aborted: &dyn Fn() -> bool,
+            _emit: &mut dyn FnMut(EngineEvent) -> bool,
+        ) {
+        }
+
+        fn run_side_question(
+            &self,
+            _request: crate::engine::SideQuestionRequest,
+            _signal: &pa_agent::abort::AbortSignal,
+            _sink: &pa_core::session_engine::side_question::SideQuestionSink,
+        ) -> crate::engine::SideQuestionOutcome {
+            crate::engine::SideQuestionOutcome::Failed {
+                answer: String::new(),
+                error: "unused".into(),
+            }
+        }
+
+        fn run_compaction(
+            &self,
+            _request: crate::engine::CompactionRequest,
+            _signal: &pa_agent::abort::AbortSignal,
+        ) -> crate::engine::CompactionOutcome {
+            crate::engine::CompactionOutcome::Failed {
+                error: "unused".into(),
+            }
+        }
+
+        fn run_branch_summary(
+            &self,
+            _request: crate::engine::BranchSummaryRequest,
+            _signal: &pa_agent::abort::AbortSignal,
+        ) -> crate::engine::BranchSummaryOutcome {
+            crate::engine::BranchSummaryOutcome::Failed {
+                error: "unused".into(),
+            }
+        }
+
+        fn rebuild_session_context(
+            &self,
+            _branch_entries: Vec<pa_types::session::FileEntry>,
+            _goal_reload: pa_core::session_engine::goal_driver::GoalBranchReload,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn try_steer_live(
+            &self,
+            input: String,
+        ) -> pa_agent::BoxFut<'static, pa_agent::stream::LiveSteerOutcome> {
+            self.received.lock().unwrap().push(input);
+            Box::pin(std::future::ready(self.outcome))
+        }
+    }
+
+    fn make_steer_item(msg: &str, done: Option<oneshot::Sender<TurnSettle>>) -> QueuedItem {
+        QueuedItem {
+            message: msg.to_string(),
+            priority: QueuePriority::Human,
+            preview: None,
+            custom_message: None,
+            agent_message: None,
+            queue_key: None,
+            admission_id: None,
+            images: Vec::new(),
+            done: done.map(TurnWaiter::Settled),
+            queue_visible: true,
+            policy: TurnPolicy::Direct,
+            forced_batch: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_live_steer_drains_steering_queue_and_settles_item() {
+        let core = Arc::new(std::sync::Mutex::new(SessionCore::test_core(
+            None,
+            "/tmp".into(),
+        )));
+        let (done_tx, done_rx) = oneshot::channel();
+        core.lock()
+            .unwrap()
+            .steering
+            .push_back(make_steer_item("pivot now", Some(done_tx)));
+        let engine = Arc::new(SteerStubEngine {
+            outcome: pa_agent::stream::LiveSteerOutcome::Accepted,
+            received: std::sync::Mutex::new(Vec::new()),
+        });
+        let events = Arc::new(EventPump::new());
+        let mut rx = events.subscribe();
+        let coalescer = Arc::new(crate::streaming::TurnStreamCoalescer::new(
+            "s1".into(),
+            "g1".into(),
+        ));
+        let work_notify = Arc::new(super::super::WorkNotify::new(Arc::new(
+            pa_core::kernel::cell_wake::CellWake::new(),
+        )));
+        let recovery = Arc::new(std::sync::Mutex::new(None));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+
+        let task = tokio::spawn(watch_live_steer(
+            Arc::clone(&stop),
+            Arc::clone(&stop_notify),
+            engine.clone(),
+            Arc::clone(&core),
+            events,
+            coalescer,
+            work_notify,
+            recovery,
+            crate::prompt_admission::WorkerAdmissions::new(),
+        ));
+
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
+            .await
+            .expect("live steer settles item")
+            .expect("sender kept");
+        assert!(matches!(settled, TurnSettle::Completed));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        stop_notify.notify_waiters();
+        task.await.unwrap();
+
+        assert!(core.lock().unwrap().steering.is_empty());
+        assert_eq!(*engine.received.lock().unwrap(), vec!["pivot now"]);
+        let mut frame_types = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            if let Ok(DaemonOutbound::SessionEvent { event, .. }) =
+                serde_json::from_slice::<DaemonOutbound>(&frame.payload)
+            {
+                if let Some(t) = event.get("type").and_then(Value::as_str) {
+                    frame_types.push(t.to_string());
+                }
+            }
+        }
+        assert_eq!(
+            frame_types,
+            vec!["message_start", "message_end", "session_action_update"]
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_live_steer_preserves_item_in_next_step_queue() {
+        let core = Arc::new(std::sync::Mutex::new(SessionCore::test_core(
+            None,
+            "/tmp".into(),
+        )));
+        let (done_tx, mut done_rx) = oneshot::channel();
+        core.lock()
+            .unwrap()
+            .steering
+            .push_back(make_steer_item("keep queued", Some(done_tx)));
+        let engine = Arc::new(SteerStubEngine {
+            outcome: pa_agent::stream::LiveSteerOutcome::Fallback,
+            received: std::sync::Mutex::new(Vec::new()),
+        });
+        let events = Arc::new(EventPump::new());
+        let coalescer = Arc::new(crate::streaming::TurnStreamCoalescer::new(
+            "s1".into(),
+            "g1".into(),
+        ));
+        let work_notify = Arc::new(super::super::WorkNotify::new(Arc::new(
+            pa_core::kernel::cell_wake::CellWake::new(),
+        )));
+        let recovery = Arc::new(std::sync::Mutex::new(None));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+
+        let task = tokio::spawn(watch_live_steer(
+            Arc::clone(&stop),
+            Arc::clone(&stop_notify),
+            engine.clone(),
+            Arc::clone(&core),
+            events,
+            coalescer,
+            Arc::clone(&work_notify),
+            recovery,
+            crate::prompt_admission::WorkerAdmissions::new(),
+        ));
+
+        // Let the watcher attempt the queued item once, then stop it.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        stop_notify.notify_waiters();
+        task.await.unwrap();
+
+        assert_eq!(core.lock().unwrap().steering.len(), 1);
+        assert_eq!(core.lock().unwrap().steering[0].message, "keep queued");
+        assert!(done_rx.try_recv().is_err());
+        assert_eq!(*engine.received.lock().unwrap(), vec!["keep queued"]);
+    }
 }

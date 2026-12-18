@@ -127,6 +127,20 @@ pub trait SessionEngine: Send + Sync {
     /// a real agent loop no-op.
     fn abort_in_flight_turn(&self) {}
 
+    /// Attempt mid-response steering over an active steerable provider transport
+    /// (for example `OpenAI` Responses WebSocket `response.steer`). Returns
+    /// `Accepted` only when the provider accepted the steer and started a
+    /// continuation carrying `input`; returns `Fallback` otherwise so the
+    /// worker keeps the item in its next-step steering queue.
+    fn try_steer_live(
+        &self,
+        _input: String,
+    ) -> pa_agent::BoxFut<'static, pa_agent::stream::LiveSteerOutcome> {
+        Box::pin(std::future::ready(
+            pa_agent::stream::LiveSteerOutcome::Fallback,
+        ))
+    }
+
     /// Stop only the session's detached (backgrounded) kernel cell — the
     /// scoped idle cancel's target: no queue is touched, no turn is
     /// aborted, and `false` answers when no detached execution runs.

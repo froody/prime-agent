@@ -124,6 +124,8 @@ pub struct AgentLoopConfig {
     pub before_tool_call: Option<BeforeToolCallFn>,
     pub after_tool_call: Option<AfterToolCallFn>,
     pub after_model_call: Option<AfterModelCallFn>,
+    /// Shared slot populated while a steerable `ModelStream` is streaming.
+    pub live_steer: Option<crate::stream::LiveSteerHandle>,
 }
 
 impl AgentLoopConfig {
@@ -153,6 +155,7 @@ impl AgentLoopConfig {
             before_tool_call: None,
             after_tool_call: None,
             after_model_call: None,
+            live_steer: None,
         }
     }
 

@@ -191,6 +191,73 @@ impl Default for StreamRequestOptions {
     }
 }
 
+/// Outcome of attempting to steer an in-flight model stream without aborting it
+/// (for example `OpenAI` Responses WebSocket `response.steer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveSteerOutcome {
+    /// Accepted by the provider and folded into a continuation response.
+    Accepted,
+    /// Not supported, rejected, or the response ended in a tool call; callers
+    /// fall back to their next-step steering queue.
+    Fallback,
+}
+
+/// Live mid-response steer callback bound to one active [`ModelStream`].
+pub type LiveSteerFn =
+    Arc<dyn Fn(String) -> crate::BoxFut<'static, LiveSteerOutcome> + Send + Sync>;
+
+/// Shared slot holding the currently streaming response's live steer callback.
+#[derive(Clone, Default)]
+pub struct LiveSteerHandle {
+    slot: Arc<std::sync::Mutex<Option<LiveSteerFn>>>,
+}
+
+impl LiveSteerHandle {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Install `hook` for the lifetime of the returned RAII guard.
+    #[must_use]
+    pub fn install(&self, hook: LiveSteerFn) -> LiveSteerGuard {
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+        LiveSteerGuard {
+            slot: Arc::clone(&self.slot),
+        }
+    }
+
+    /// Attempt to steer the active response with `input`.
+    pub async fn try_steer(&self, input: String) -> LiveSteerOutcome {
+        let hook = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match hook {
+            Some(hook) => hook(input).await,
+            None => LiveSteerOutcome::Fallback,
+        }
+    }
+}
+
+/// Clears the installed [`LiveSteerHandle`] hook when dropped.
+pub struct LiveSteerGuard {
+    slot: Arc<std::sync::Mutex<Option<LiveSteerFn>>>,
+}
+
+impl Drop for LiveSteerGuard {
+    fn drop(&mut self) {
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 /// The streaming surface the agent loop consumes.
 ///
 /// `next_event` returns `None` when the event sequence is exhausted; `result`
@@ -204,6 +271,11 @@ pub trait ModelStream: Send {
     /// Close/cancel the underlying stream, used when the agent aborts
     /// mid-stream. Must be idempotent.
     fn close(&mut self) {}
+    /// Optional live mid-response steer hook when the underlying transport
+    /// supports steering an active generation (e.g. `OpenAI` Responses WebSocket).
+    fn live_steer(&self) -> Option<LiveSteerFn> {
+        None
+    }
 }
 
 pub type StreamFn = Arc<

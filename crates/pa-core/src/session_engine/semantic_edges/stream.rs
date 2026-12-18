@@ -139,6 +139,10 @@ impl ModelStream for SemanticStream {
         self.fail();
         self.inner.close();
     }
+
+    fn live_steer(&self) -> Option<pa_agent::stream::LiveSteerFn> {
+        self.inner.live_steer()
+    }
 }
 
 impl Drop for SemanticStream {

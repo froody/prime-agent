@@ -400,9 +400,27 @@ pub fn stream_once_with_image_downgrade_hook(
             handle.end(None);
         }
     });
+    let live_steer = (model.api == "openai-codex-responses")
+        .then(|| options.session_id.clone())
+        .flatten()
+        .map(|session_id| -> pa_agent::stream::LiveSteerFn {
+            Arc::new(move |input: String| {
+                let session_id = session_id.clone();
+                Box::pin(async move {
+                    match pa_ai::try_steer_active_codex_websocket(&session_id, input).await {
+                        pa_ai::CodexSteerResult::Consumed => {
+                            pa_agent::stream::LiveSteerOutcome::Accepted
+                        }
+                        pa_ai::CodexSteerResult::Fallback => {
+                            pa_agent::stream::LiveSteerOutcome::Fallback
+                        }
+                    }
+                })
+            })
+        });
     // Keep the pump task alive as long as the stream lives.
     let (forwarder, consumer) = (forwarder, consumer);
-    Ok(consumer_pump(forwarder, consumer, cancel))
+    Ok(consumer_pump(forwarder, consumer, cancel, live_steer))
 }
 
 /// A stream adapter pinned to one target (headless runtimes resolve
@@ -529,11 +547,13 @@ fn consumer_pump(
     forwarder: tokio::task::JoinHandle<()>,
     consumer: pa_agent::stream::AssistantMessageEventStream,
     cancel: tokio_util::sync::CancellationToken,
+    live_steer: Option<pa_agent::stream::LiveSteerFn>,
 ) -> Box<dyn ModelStream> {
     Box::new(PumpedStream {
         _forwarder: forwarder,
         stream: consumer,
         cancel,
+        live_steer,
     })
 }
 
@@ -543,6 +563,7 @@ struct PumpedStream {
     _forwarder: tokio::task::JoinHandle<()>,
     stream: pa_agent::stream::AssistantMessageEventStream,
     cancel: tokio_util::sync::CancellationToken,
+    live_steer: Option<pa_agent::stream::LiveSteerFn>,
 }
 
 impl Drop for PumpedStream {
@@ -570,6 +591,10 @@ impl ModelStream for PumpedStream {
     /// — the token's cancelled state is sticky.
     fn close(&mut self) {
         self.cancel.cancel();
+    }
+
+    fn live_steer(&self) -> Option<pa_agent::stream::LiveSteerFn> {
+        self.live_steer.clone()
     }
 }
 

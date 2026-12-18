@@ -29,6 +29,9 @@ pub mod codex_debug {
         reset_debug_stats as reset_websocket_debug_stats, WebSocketDebugStats,
     };
 }
+pub use crate::providers::openai_codex_responses::websocket::{
+    try_steer_active_session as try_steer_active_codex_websocket, SteerResult as CodexSteerResult,
+};
 pub use providers::simple_options::{default_request_max_tokens, effective_request_max_tokens};
 pub use registry::{Provider, ProviderRegistry};
 pub use stream::{

@@ -44,6 +44,7 @@ pub struct ResponsesStreamProcessor<'a> {
     slots: HashMap<u64, Slot>,
     current_output_index: Option<u64>,
     saw_terminal_response: bool,
+    prior_usage: Usage,
 }
 
 impl<'a> ResponsesStreamProcessor<'a> {
@@ -61,7 +62,25 @@ impl<'a> ResponsesStreamProcessor<'a> {
             slots: HashMap::new(),
             current_output_index: None,
             saw_terminal_response: false,
+            prior_usage: Usage::default(),
         }
+    }
+
+    /// Accumulate usage from a completed pre-steer response segment before a
+    /// WebSocket `response.steer` continuation starts a fresh `response.created`.
+    pub fn record_intermediate_completion(&mut self, event: &Value) {
+        let Some(response) = event.get("response") else {
+            return;
+        };
+        if !response
+            .get("usage")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            return;
+        }
+        let prev = std::mem::take(&mut self.prior_usage);
+        self.record_response_usage(response);
+        self.prior_usage = merge_usage(prev, self.output.usage);
     }
 
     fn block_kind(&self, content_index: usize) -> Option<&'static str> {
@@ -96,6 +115,8 @@ impl<'a> ResponsesStreamProcessor<'a> {
 
         match event_type {
             "response.created" => {
+                self.slots.clear();
+                self.current_output_index = None;
                 if let Some(id) = event
                     .get("response")
                     .and_then(|response| response.get("id"))
@@ -886,6 +907,9 @@ impl<'a> ResponsesStreamProcessor<'a> {
             };
             apply(&mut self.output.usage, service_tier);
         }
+        if self.prior_usage.total_tokens > 0 || self.prior_usage.cost.total.0 > 0.0 {
+            self.output.usage = merge_usage(self.prior_usage, self.output.usage);
+        }
     }
 
     /// Retain a `response.failed` event's reported usage on the output message (#4501): the
@@ -948,6 +972,23 @@ impl<'a> ResponsesStreamProcessor<'a> {
             }));
         }
         Ok(())
+    }
+}
+
+fn merge_usage(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input: a.input.saturating_add(b.input),
+        output: a.output.saturating_add(b.output),
+        cache_read: a.cache_read.saturating_add(b.cache_read),
+        cache_write: a.cache_write.saturating_add(b.cache_write),
+        total_tokens: a.total_tokens.saturating_add(b.total_tokens),
+        cost: UsageCost {
+            input: crate::types::JsNumber(a.cost.input.0 + b.cost.input.0),
+            output: crate::types::JsNumber(a.cost.output.0 + b.cost.output.0),
+            cache_read: crate::types::JsNumber(a.cost.cache_read.0 + b.cost.cache_read.0),
+            cache_write: crate::types::JsNumber(a.cost.cache_write.0 + b.cost.cache_write.0),
+            total: crate::types::JsNumber(a.cost.total.0 + b.cost.total.0),
+        },
     }
 }
 

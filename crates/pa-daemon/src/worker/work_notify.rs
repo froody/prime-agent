@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 /// reaches a sleeping cell without a call of its own.
 pub(crate) struct WorkNotify {
     runner: Notify,
+    live_steer: Notify,
     cell_wake: Arc<CellWake>,
 }
 
@@ -19,22 +20,29 @@ impl WorkNotify {
     pub(crate) fn new(cell_wake: Arc<CellWake>) -> Self {
         Self {
             runner: Notify::new(),
+            live_steer: Notify::new(),
             cell_wake,
         }
     }
 
     pub(crate) fn notify_one(&self) {
         self.runner.notify_one();
+        self.live_steer.notify_one();
         self.cell_wake.request();
     }
 
     pub(crate) fn notify_waiters(&self) {
         self.runner.notify_waiters();
+        self.live_steer.notify_waiters();
         self.cell_wake.request();
     }
 
     pub(crate) fn notified(&self) -> Notified<'_> {
         self.runner.notified()
+    }
+
+    pub(crate) fn live_steer_notified(&self) -> Notified<'_> {
+        self.live_steer.notified()
     }
 }
 

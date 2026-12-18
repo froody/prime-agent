@@ -442,14 +442,20 @@ async fn run_websocket_attempt(
     }
 
     let sent = connection
-        .send_request(&request_body, options.base.signal.clone())
+        .send_request_steerable(&request_body, options.base.signal.clone())
         .await;
 
     let mut keep_connection = true;
+    let mut steer_consumed = false;
     let start_partial = output.clone();
     let process = async {
         // A failed send releases the connection through the error arm below, like a failed stream.
-        let mut events = sent?;
+        let (mut events, active_steer) = sent?;
+        let _steer_guard = websocket::ActiveSteerGuard::register(
+            session_id,
+            connection.connection_id,
+            active_steer,
+        );
         let model_id = model.id.clone();
         let hooks = ResponsesStreamHooks {
             request_service_tier: resolve_codex_request_service_tier(model, options),
@@ -481,6 +487,12 @@ async fn run_websocket_attempt(
                             break;
                         }
                     }
+                    websocket::WorkerEvent::IntermediateCompleted(event) => {
+                        processor.record_intermediate_completion(&event);
+                    }
+                    websocket::WorkerEvent::SteerConsumed => {
+                        steer_consumed = true;
+                    }
                     websocket::WorkerEvent::Terminal(result) => {
                         result?;
                         break;
@@ -507,7 +519,11 @@ async fn run_websocket_attempt(
                 .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
             {
                 keep_connection = false;
-            } else if use_cached_context && connection.cached && output.response_id.is_some() {
+            } else if use_cached_context
+                && connection.cached
+                && output.response_id.is_some()
+                && !steer_consumed
+            {
                 let response_items = convert_responses_messages(
                     model,
                     &Context {

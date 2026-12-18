@@ -3,13 +3,14 @@
 //! Each connection owns a worker task that holds the socket; requests talk to it over a command
 //! channel and receive events over a fresh channel per request.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures::stream::SplitStream;
+use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::{CapacityError, ProtocolError};
 use tokio_tungstenite::tungstenite::Error as WsError;
@@ -37,6 +38,98 @@ pub use crate::providers::openai_codex_responses::session::{
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Outcome of attempting `response.steer` over an active Responses WebSocket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerResult {
+    /// The server accepted `response.steer` and started a continuation response
+    /// carrying the steered input.
+    Consumed,
+    /// Rejected (`response.steer.failed`), ended in a tool call before continuing,
+    /// no steerable WebSocket was active, or the socket ended first. Callers keep
+    /// the message in their next-step steering queue.
+    Fallback,
+}
+
+pub(crate) struct SteerCommand {
+    pub input: String,
+    pub ack: oneshot::Sender<SteerResult>,
+}
+
+/// Live mid-response steer handle bound to one active WebSocket request.
+#[derive(Clone)]
+pub struct ActiveWebSocketSteer {
+    tx: mpsc::UnboundedSender<SteerCommand>,
+}
+
+impl ActiveWebSocketSteer {
+    /// Send `response.steer` with `input` over the active WebSocket and wait until
+    /// the server starts a continuation (`Consumed`) or rejects/ends (`Fallback`).
+    pub async fn steer(&self, input: String) -> SteerResult {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self.tx.send(SteerCommand { input, ack: ack_tx }).is_err() {
+            return SteerResult::Fallback;
+        }
+        ack_rx.await.unwrap_or(SteerResult::Fallback)
+    }
+}
+
+/// RAII registration for a session's active mid-turn WebSocket steer handle.
+pub(crate) struct ActiveSteerGuard {
+    session_id: Option<String>,
+    connection_id: u64,
+}
+
+impl ActiveSteerGuard {
+    pub(crate) fn register(
+        session_id: Option<&str>,
+        connection_id: u64,
+        steer: ActiveWebSocketSteer,
+    ) -> Self {
+        if let Some(session_id) = session_id {
+            if let Ok(mut state) = session_state().lock() {
+                state
+                    .active_steers
+                    .insert(session_id.to_string(), (connection_id, steer));
+            }
+        }
+        Self {
+            session_id: session_id.map(str::to_string),
+            connection_id,
+        }
+    }
+}
+
+impl Drop for ActiveSteerGuard {
+    fn drop(&mut self) {
+        let Some(session_id) = self.session_id.as_deref() else {
+            return;
+        };
+        if let Ok(mut state) = session_state().lock() {
+            let matches = state
+                .active_steers
+                .get(session_id)
+                .is_some_and(|(id, _)| *id == self.connection_id);
+            if matches {
+                state.active_steers.remove(session_id);
+            }
+        }
+    }
+}
+
+/// Attempt to steer an in-flight Responses WebSocket request for `session_id`.
+/// Returns `SteerResult::Fallback` when no steerable WebSocket is active, when
+/// the server rejects `response.steer`, or when the response ends in a tool call.
+pub async fn try_steer_active_session(session_id: &str, input: String) -> SteerResult {
+    let handle = session_state()
+        .lock()
+        .ok()
+        .and_then(|state| state.active_steers.get(session_id).map(|(_, h)| h.clone()));
+    match handle {
+        Some(steer) => steer.steer(input).await,
+        None => SteerResult::Fallback,
+    }
+}
+
 /// Command sent to a connection's worker task.
 pub(crate) enum WorkerCommand {
     /// Send one `response.create` request; events flow over `events`.
@@ -47,6 +140,8 @@ pub(crate) enum WorkerCommand {
         /// it, so the worker races each read against the current request's token, never the
         /// opener's (which fires when that first request's stream is dropped).
         signal: Option<CancellationToken>,
+        /// Optional channel delivering mid-turn `response.steer` requests while this response streams.
+        steer_rx: Option<mpsc::UnboundedReceiver<SteerCommand>>,
     },
     Close,
 }
@@ -54,6 +149,10 @@ pub(crate) enum WorkerCommand {
 /// Events a worker forwards to the active request.
 pub enum WorkerEvent {
     Event(Value),
+    /// Pre-steer response completed and a continuation response is starting.
+    IntermediateCompleted(Value),
+    /// One or more mid-turn `response.steer` inputs were consumed into the continuation response.
+    SteerConsumed,
     /// Terminal marker after the completion event (Ok) or an error (Err).
     Terminal(Result<(), CodexStreamError>),
 }
@@ -242,6 +341,7 @@ async fn connection_worker(stream: WsStream, mut commands: mpsc::Receiver<Worker
                 body,
                 events,
                 signal,
+                steer_rx,
             } => {
                 if sink.send(Message::Text(body.into())).await.is_err() {
                     // A dead socket surfaces through its close event (the TS runtime's send on a
@@ -257,7 +357,9 @@ async fn connection_worker(stream: WsStream, mut commands: mpsc::Receiver<Worker
                     let _ = sink.close().await;
                     return;
                 }
-                let terminal = read_request_events(&mut stream, &events, signal.as_ref()).await;
+                let terminal =
+                    read_request_events(&mut sink, &mut stream, &events, signal.as_ref(), steer_rx)
+                        .await;
                 if terminal.is_err() {
                     let _ = events.send(WorkerEvent::Terminal(terminal)).await;
                     let _ = sink.close().await;
@@ -269,26 +371,120 @@ async fn connection_worker(stream: WsStream, mut commands: mpsc::Receiver<Worker
     }
 }
 
-/// Read one request's events until completion, close, or error.
+#[derive(Default)]
+struct PendingSteers {
+    /// Arrived before `response.created` provided `current_response_id`.
+    early: VecDeque<SteerCommand>,
+    /// Sent as `response.steer`, awaiting `.accepted` or `.failed`.
+    pending: VecDeque<SteerCommand>,
+    /// Server emitted `response.steer.accepted`, awaiting continuation `response.created`.
+    accepted: VecDeque<SteerCommand>,
+}
+
+impl PendingSteers {
+    fn is_awaiting_server(&self) -> bool {
+        !self.pending.is_empty() || !self.accepted.is_empty()
+    }
+}
+
+impl Drop for PendingSteers {
+    fn drop(&mut self) {
+        for cmd in self
+            .early
+            .drain(..)
+            .chain(self.pending.drain(..))
+            .chain(self.accepted.drain(..))
+        {
+            let _ = cmd.ack.send(SteerResult::Fallback);
+        }
+    }
+}
+
+async fn send_steer_frame(
+    sink: &mut SplitSink<WsStream, Message>,
+    response_id: &str,
+    cmd: SteerCommand,
+    pending: &mut VecDeque<SteerCommand>,
+) {
+    let payload = json!({
+        "type": "response.steer",
+        "previous_response_id": response_id,
+        "input": cmd.input,
+    });
+    if sink
+        .send(Message::Text(payload.to_string().into()))
+        .await
+        .is_ok()
+    {
+        pending.push_back(cmd);
+    } else {
+        let _ = cmd.ack.send(SteerResult::Fallback);
+    }
+}
+
+fn response_contains_function_call(event: &Value) -> bool {
+    event
+        .get("response")
+        .and_then(|response| response.get("output"))
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+        })
+}
+
+/// Read one request's events until completion, close, or error, optionally
+/// multiplexing mid-turn `response.steer` frames over the active WebSocket.
+#[allow(clippy::too_many_lines)]
 async fn read_request_events(
+    sink: &mut SplitSink<WsStream, Message>,
     stream: &mut SplitStream<WsStream>,
     events: &mpsc::Sender<WorkerEvent>,
     signal: Option<&CancellationToken>,
+    mut steer_rx: Option<mpsc::UnboundedReceiver<SteerCommand>>,
 ) -> Result<(), CodexStreamError> {
     let mut saw_completion = false;
+    let mut current_response_id: Option<String> = None;
+    let mut streaming = true;
+    let mut saw_tool_call = false;
+    let mut held_completed: Option<Value> = None;
+    let mut steers = PendingSteers::default();
+
     loop {
         if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return Err(CodexStreamError::Aborted);
         }
-        let next = stream.next();
-        let message = match signal {
-            Some(signal) => {
-                tokio::select! {
-                    () = signal.cancelled() => return Err(CodexStreamError::Aborted),
-                    message = next => message,
+        let message = tokio::select! {
+            () = async {
+                match signal {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
                 }
+            } => return Err(CodexStreamError::Aborted),
+            steer = async {
+                match steer_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match steer {
+                    Some(cmd) => {
+                        if !streaming && (saw_tool_call || !steers.is_awaiting_server()) {
+                            let _ = cmd.ack.send(SteerResult::Fallback);
+                        } else if let Some(resp_id) = current_response_id.as_deref() {
+                            send_steer_frame(sink, resp_id, cmd, &mut steers.pending).await;
+                        } else {
+                            steers.early.push_back(cmd);
+                        }
+                    }
+                    None => {
+                        steer_rx = None;
+                    }
+                }
+                continue;
             }
-            None => next.await,
+            message = stream.next() => message,
         };
         match message {
             // Peer EOF without a close frame: the runtime fires a close event with code 1006
@@ -304,11 +500,119 @@ async fn read_request_events(
                 match serde_json::from_str::<Value>(&text) {
                     Ok(event) => {
                         let event_type = event.get("type").and_then(Value::as_str);
-                        if matches!(
-                            event_type,
-                            Some("response.completed" | "response.done" | "response.incomplete")
-                        ) {
-                            saw_completion = true;
+                        match event_type {
+                            Some("response.steer.accepted") => {
+                                if let Some(cmd) = steers.pending.pop_front() {
+                                    steers.accepted.push_back(cmd);
+                                }
+                                if !streaming && (saw_tool_call || !steers.is_awaiting_server()) {
+                                    if let Some(completed) = held_completed.take() {
+                                        if events.send(WorkerEvent::Event(completed)).await.is_err()
+                                        {
+                                            return Err(CodexStreamError::Transport(
+                                                WebSocketTransportError::runtime(
+                                                    "WebSocket request cancelled",
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    return Ok(());
+                                }
+                                continue;
+                            }
+                            Some("response.steer.failed") => {
+                                if let Some(cmd) = steers.pending.pop_front() {
+                                    let _ = cmd.ack.send(SteerResult::Fallback);
+                                }
+                                if !streaming && (saw_tool_call || !steers.is_awaiting_server()) {
+                                    if let Some(completed) = held_completed.take() {
+                                        if events.send(WorkerEvent::Event(completed)).await.is_err()
+                                        {
+                                            return Err(CodexStreamError::Transport(
+                                                WebSocketTransportError::runtime(
+                                                    "WebSocket request cancelled",
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    return Ok(());
+                                }
+                                continue;
+                            }
+                            Some("response.created") => {
+                                let new_id = event
+                                    .get("response")
+                                    .and_then(|response| response.get("id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
+                                if current_response_id.is_some() {
+                                    if let Some(prev_completed) = held_completed.take() {
+                                        if events
+                                            .send(WorkerEvent::IntermediateCompleted(
+                                                prev_completed,
+                                            ))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return Err(CodexStreamError::Transport(
+                                                WebSocketTransportError::runtime(
+                                                    "WebSocket request cancelled",
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    let mut any_consumed = false;
+                                    while let Some(cmd) = steers.accepted.pop_front() {
+                                        any_consumed = true;
+                                        let _ = cmd.ack.send(SteerResult::Consumed);
+                                    }
+                                    if any_consumed
+                                        && events.send(WorkerEvent::SteerConsumed).await.is_err()
+                                    {
+                                        return Err(CodexStreamError::Transport(
+                                            WebSocketTransportError::runtime(
+                                                "WebSocket request cancelled",
+                                            ),
+                                        ));
+                                    }
+                                }
+                                current_response_id = new_id;
+                                streaming = true;
+                                saw_tool_call = false;
+                                if let Some(resp_id) = current_response_id.clone() {
+                                    while let Some(cmd) = steers.early.pop_front() {
+                                        send_steer_frame(sink, &resp_id, cmd, &mut steers.pending)
+                                            .await;
+                                    }
+                                }
+                            }
+                            Some("response.output_item.added" | "response.output_item.done") => {
+                                if event
+                                    .get("item")
+                                    .and_then(|item| item.get("type"))
+                                    .and_then(Value::as_str)
+                                    == Some("function_call")
+                                {
+                                    saw_tool_call = true;
+                                }
+                            }
+                            Some(
+                                "response.completed" | "response.done" | "response.incomplete",
+                            ) => {
+                                if response_contains_function_call(&event) {
+                                    saw_tool_call = true;
+                                }
+                                streaming = false;
+                                // A response that ended in a tool call cannot continue server-side;
+                                // finish now so any pending/accepted steers fall back cleanly to the
+                                // next-step queue.
+                                if !saw_tool_call && steers.is_awaiting_server() {
+                                    held_completed = Some(event);
+                                    continue;
+                                }
+                                saw_completion = true;
+                            }
+                            _ => {}
                         }
                         if events.send(WorkerEvent::Event(event)).await.is_err() {
                             // The request consumer is gone (its receiver was dropped); nobody
@@ -384,11 +688,23 @@ pub struct AcquiredConnection {
 
 impl AcquiredConnection {
     /// Send the `response.create` request and return the event channel.
+    #[cfg(test)]
     pub async fn send_request(
         &self,
         body: &Value,
         signal: Option<CancellationToken>,
     ) -> Result<mpsc::Receiver<WorkerEvent>, CodexStreamError> {
+        let (events, _steer) = self.send_request_steerable(body, signal).await?;
+        Ok(events)
+    }
+
+    /// Send the `response.create` request and return both the event channel and a
+    /// live `response.steer` handle bound to this request.
+    pub async fn send_request_steerable(
+        &self,
+        body: &Value,
+        signal: Option<CancellationToken>,
+    ) -> Result<(mpsc::Receiver<WorkerEvent>, ActiveWebSocketSteer), CodexStreamError> {
         if signal
             .as_ref()
             .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
@@ -398,11 +714,13 @@ impl AcquiredConnection {
         let mut request = body.clone();
         request["type"] = Value::String("response.create".to_string());
         let (event_tx, event_rx) = mpsc::channel(64);
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
         self.worker
             .send(WorkerCommand::Send {
                 body: request.to_string(),
                 events: event_tx,
                 signal,
+                steer_rx: Some(steer_rx),
             })
             .await
             .map_err(|_| {
@@ -413,7 +731,7 @@ impl AcquiredConnection {
                     WEBSOCKET_CONNECTION_ENDED_REASON,
                 ))
             })?;
-        Ok(event_rx)
+        Ok((event_rx, ActiveWebSocketSteer { tx: steer_tx }))
     }
 
     /// Ask the worker to close the socket.
@@ -820,7 +1138,9 @@ mod ws_wire_tests {
             .expect("request sent");
         loop {
             match events.recv().await.expect("worker stays alive") {
-                WorkerEvent::Event(_) => {}
+                WorkerEvent::Event(_)
+                | WorkerEvent::IntermediateCompleted(_)
+                | WorkerEvent::SteerConsumed => {}
                 WorkerEvent::Terminal(result) => return result.expect_err("scripted failure"),
             }
         }
@@ -894,5 +1214,234 @@ mod ws_wire_tests {
                 .starts_with("Invalid Codex WebSocket JSON: "),
             "unexpected text {error}"
         );
+    }
+
+    async fn spawn_ws_server<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: FnOnce(tokio_tungstenite::WebSocketStream<TcpStream>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws accept");
+            handler(ws).await;
+        });
+        (format!("ws://127.0.0.1:{}/responses", addr.port()), task)
+    }
+
+    #[tokio::test]
+    async fn mid_turn_steer_accepted_sends_frame_and_continues_response() {
+        let (url, server) = spawn_ws_server(|mut ws| async move {
+            let create = ws.next().await.expect("create").expect("frame");
+            let create_json: Value = serde_json::from_str(&create.into_text().unwrap()).unwrap();
+            assert_eq!(create_json["type"], "response.create");
+
+            ws.send(Message::Text(
+                json!({"type": "response.created", "response": {"id": "resp_1"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            let steer = ws.next().await.expect("steer").expect("frame");
+            let steer_json: Value = serde_json::from_str(&steer.into_text().unwrap()).unwrap();
+            assert_eq!(
+                steer_json,
+                json!({
+                    "type": "response.steer",
+                    "previous_response_id": "resp_1",
+                    "input": "pivot to rust"
+                })
+            );
+
+            for ev in [
+                json!({"type": "response.steer.accepted"}),
+                json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "output": []}}),
+                json!({"type": "response.created", "response": {"id": "resp_2"}}),
+                json!({"type": "response.completed", "response": {"id": "resp_2", "status": "completed", "output": []}}),
+            ] {
+                ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+            }
+        })
+        .await;
+
+        let conn = acquire_websocket(&url, &[], None, None).await.unwrap();
+        let (mut events, steer) = conn
+            .send_request_steerable(&json!({"model": "gpt-5"}), None)
+            .await
+            .unwrap();
+
+        // Wait for resp_1 created, then steer mid-turn.
+        let Some(WorkerEvent::Event(created)) = events.recv().await else {
+            panic!("expected response.created");
+        };
+        assert_eq!(created["response"]["id"], "resp_1");
+
+        let steer_fut = tokio::spawn(async move { steer.steer("pivot to rust".into()).await });
+
+        let mut saw_intermediate = false;
+        let mut saw_consumed = false;
+        let mut final_id = None;
+        while let Some(ev) = events.recv().await {
+            match ev {
+                WorkerEvent::IntermediateCompleted(v) => {
+                    assert_eq!(v["response"]["id"], "resp_1");
+                    saw_intermediate = true;
+                }
+                WorkerEvent::SteerConsumed => saw_consumed = true,
+                WorkerEvent::Event(v) if v["type"] == "response.completed" => {
+                    final_id = v["response"]["id"].as_str().map(str::to_string);
+                }
+                WorkerEvent::Event(_) => {}
+                WorkerEvent::Terminal(res) => {
+                    res.expect("terminal ok");
+                    break;
+                }
+            }
+        }
+
+        assert!(saw_intermediate);
+        assert!(saw_consumed);
+        assert_eq!(final_id.as_deref(), Some("resp_2"));
+        assert_eq!(steer_fut.await.unwrap(), SteerResult::Consumed);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn early_steer_buffers_until_response_created() {
+        let (url, server) = spawn_ws_server(|mut ws| async move {
+            let _create = ws.next().await.expect("create").expect("frame");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            ws.send(Message::Text(
+                json!({"type": "response.created", "response": {"id": "resp_early"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            let steer = ws.next().await.expect("steer").expect("frame");
+            let steer_json: Value = serde_json::from_str(&steer.into_text().unwrap()).unwrap();
+            assert_eq!(steer_json["previous_response_id"], "resp_early");
+            assert_eq!(steer_json["input"], "early nudge");
+
+            for ev in [
+                json!({"type": "response.steer.accepted"}),
+                json!({"type": "response.completed", "response": {"id": "resp_early", "status": "completed", "output": []}}),
+                json!({"type": "response.created", "response": {"id": "resp_early_2"}}),
+                json!({"type": "response.completed", "response": {"id": "resp_early_2", "status": "completed", "output": []}}),
+            ] {
+                ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+            }
+        })
+        .await;
+
+        let conn = acquire_websocket(&url, &[], None, None).await.unwrap();
+        let (mut events, steer) = conn
+            .send_request_steerable(&json!({"model": "gpt-5"}), None)
+            .await
+            .unwrap();
+
+        let steer_fut = tokio::spawn(async move { steer.steer("early nudge".into()).await });
+        while let Some(ev) = events.recv().await {
+            if let WorkerEvent::Terminal(res) = ev {
+                res.expect("terminal ok");
+                break;
+            }
+        }
+        assert_eq!(steer_fut.await.unwrap(), SteerResult::Consumed);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn steer_rejected_falls_back_and_completes_current_response() {
+        let (url, server) = spawn_ws_server(|mut ws| async move {
+            let _create = ws.next().await.expect("create").expect("frame");
+            ws.send(Message::Text(
+                json!({"type": "response.created", "response": {"id": "resp_rej"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _steer = ws.next().await.expect("steer").expect("frame");
+            for ev in [
+                json!({"type": "response.completed", "response": {"id": "resp_rej", "status": "completed", "output": []}}),
+                json!({"type": "response.steer.failed"}),
+            ] {
+                ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+            }
+        })
+        .await;
+
+        let conn = acquire_websocket(&url, &[], None, None).await.unwrap();
+        let (mut events, steer) = conn
+            .send_request_steerable(&json!({"model": "gpt-5"}), None)
+            .await
+            .unwrap();
+        let _ = events.recv().await; // response.created
+
+        let steer_fut = tokio::spawn(async move { steer.steer("too late".into()).await });
+        let mut saw_completed = false;
+        while let Some(ev) = events.recv().await {
+            match ev {
+                WorkerEvent::Event(v) if v["type"] == "response.completed" => saw_completed = true,
+                WorkerEvent::Event(_)
+                | WorkerEvent::IntermediateCompleted(_)
+                | WorkerEvent::SteerConsumed => {}
+                WorkerEvent::Terminal(res) => {
+                    res.expect("terminal ok");
+                    break;
+                }
+            }
+        }
+        assert!(saw_completed);
+        assert_eq!(steer_fut.await.unwrap(), SteerResult::Fallback);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn response_ending_in_tool_call_falls_back_without_waiting_for_continuation() {
+        let (url, server) = spawn_ws_server(|mut ws| async move {
+            let _create = ws.next().await.expect("create").expect("frame");
+            ws.send(Message::Text(
+                json!({"type": "response.created", "response": {"id": "resp_tool"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _steer = ws.next().await.expect("steer").expect("frame");
+            for ev in [
+                json!({"type": "response.steer.accepted"}),
+                json!({"type": "response.output_item.done", "item": {"type": "function_call", "name": "bash", "call_id": "call_1", "arguments": "{}"}}),
+                json!({"type": "response.completed", "response": {"id": "resp_tool", "status": "completed", "output": [{"type": "function_call"}]}}),
+            ] {
+                ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+            }
+        })
+        .await;
+
+        let conn = acquire_websocket(&url, &[], None, None).await.unwrap();
+        let (mut events, steer) = conn
+            .send_request_steerable(&json!({"model": "gpt-5"}), None)
+            .await
+            .unwrap();
+        let _ = events.recv().await; // response.created
+
+        let steer_fut = tokio::spawn(async move { steer.steer("after tool".into()).await });
+        while let Some(ev) = events.recv().await {
+            if let WorkerEvent::Terminal(res) = ev {
+                res.expect("terminal ok");
+                break;
+            }
+        }
+        assert_eq!(steer_fut.await.unwrap(), SteerResult::Fallback);
+        server.await.unwrap();
     }
 }

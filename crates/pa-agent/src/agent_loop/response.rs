@@ -154,6 +154,29 @@ async fn stream_assistant_response_inner(
     )
     .await?;
 
+    let accepted_steers: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _live_steer_guard =
+        config
+            .live_steer
+            .as_ref()
+            .zip(response.live_steer())
+            .map(|(slot, hook)| {
+                let accepted = Arc::clone(&accepted_steers);
+                let wrapped: crate::stream::LiveSteerFn = Arc::new(move |input: String| {
+                    let hook = Arc::clone(&hook);
+                    let accepted = Arc::clone(&accepted);
+                    Box::pin(async move {
+                        let outcome = hook(input.clone()).await;
+                        if outcome == crate::stream::LiveSteerOutcome::Accepted {
+                            accepted.lock().unwrap().push(input);
+                        }
+                        outcome
+                    })
+                });
+                slot.install(wrapped)
+            });
+
     loop {
         let next = match signal {
             Some(signal) => {
@@ -203,14 +226,12 @@ async fn stream_assistant_response_inner(
                         }
                     }
                 }
-                if *added_partial {
-                    *context.messages.last_mut().unwrap() =
-                        AgentMessage::from(final_message.clone());
-                } else {
-                    context
-                        .messages
-                        .push(AgentMessage::from(final_message.clone()));
-                }
+                finalize_assistant_message(
+                    context,
+                    *added_partial,
+                    &accepted_steers,
+                    &final_message,
+                );
                 if !*added_partial {
                     emit(AgentEvent::MessageStart {
                         message: AgentMessage::from(final_message.clone()),
@@ -230,12 +251,8 @@ async fn stream_assistant_response_inner(
     // Stream ended without a terminal event: resolve the final message (TS
     // awaits `response.result()` here too).
     let final_message = race_with_abort(response.result(), signal).await?;
-    if *added_partial {
-        *context.messages.last_mut().unwrap() = AgentMessage::from(final_message.clone());
-    } else {
-        context
-            .messages
-            .push(AgentMessage::from(final_message.clone()));
+    finalize_assistant_message(context, *added_partial, &accepted_steers, &final_message);
+    if !*added_partial {
         emit(AgentEvent::MessageStart {
             message: AgentMessage::from(final_message.clone()),
         })
@@ -246,6 +263,36 @@ async fn stream_assistant_response_inner(
     })
     .await?;
     Ok(final_message)
+}
+
+/// Insert any accepted mid-turn steered user inputs immediately before the
+/// finalized assistant message so conversation history retains them without
+/// breaking `Assistant(ToolUse) -> ToolResult` adjacency.
+fn finalize_assistant_message(
+    context: &mut AgentContext,
+    added_partial: bool,
+    accepted_steers: &std::sync::Mutex<Vec<String>>,
+    final_message: &AssistantMessage,
+) {
+    let steers: Vec<String> = std::mem::take(&mut *accepted_steers.lock().unwrap());
+    let assistant_index = if added_partial {
+        let idx = context.messages.len().saturating_sub(1);
+        context.messages[idx] = AgentMessage::from(final_message.clone());
+        idx
+    } else {
+        let idx = context.messages.len();
+        context
+            .messages
+            .push(AgentMessage::from(final_message.clone()));
+        idx
+    };
+    for (offset, text) in steers.into_iter().enumerate() {
+        let user = AgentMessage::from(crate::types::UserMessage {
+            content: crate::types::UserContent::Text(text),
+            timestamp: final_message.timestamp,
+        });
+        context.messages.insert(assistant_index + offset, user);
+    }
 }
 
 fn event_partial(event: &crate::stream::AssistantMessageEvent) -> Option<&AssistantMessage> {
@@ -261,5 +308,133 @@ fn event_partial(event: &crate::stream::AssistantMessageEvent) -> Option<&Assist
         | crate::stream::AssistantMessageEvent::ToolCallDelta { partial, .. }
         | crate::stream::AssistantMessageEvent::ToolCallEnd { partial, .. } => Some(partial),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::{
+        event_stream, AssistantMessageEvent, LiveSteerFn, LiveSteerHandle, LiveSteerOutcome,
+        ModelStream,
+    };
+    use crate::types::{
+        AssistantContent, Message, Model, StopReason, TextContent, Usage, UserContent,
+    };
+
+    struct SteerableStream {
+        inner: crate::stream::AssistantMessageEventStream,
+        steer: LiveSteerFn,
+    }
+
+    impl ModelStream for SteerableStream {
+        fn next_event(&mut self) -> crate::BoxFut<'_, Option<AssistantMessageEvent>> {
+            self.inner.next_event()
+        }
+
+        fn result(&mut self) -> crate::BoxFut<'_, anyhow::Result<AssistantMessage>> {
+            self.inner.result()
+        }
+
+        fn live_steer(&self) -> Option<LiveSteerFn> {
+            Some(Arc::clone(&self.steer))
+        }
+    }
+
+    fn test_assistant(text: &str) -> AssistantMessage {
+        AssistantMessage {
+            content: vec![AssistantContent::Text(TextContent {
+                text: text.to_string(),
+                text_signature: None,
+            })],
+            api: "openai-codex-responses".into(),
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::zero(),
+            stop_reason: StopReason::Stop,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 100,
+        }
+    }
+
+    #[tokio::test]
+    async fn live_steer_accepted_records_user_message_before_final_assistant_message() {
+        let live_steer = LiveSteerHandle::new();
+        let (handle, inner) = event_stream();
+        let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        let inner_slot = Arc::new(std::sync::Mutex::new(Some(inner)));
+        let stream_fn: StreamFn = Arc::new(move |_model, _ctx, _opts| {
+            let handle = handle.clone();
+            let steer_tx = steer_tx.clone();
+            let inner = inner_slot.lock().unwrap().take().expect("called once");
+            Box::pin(async move {
+                let partial = test_assistant("part1");
+                handle.push(AssistantMessageEvent::Start { partial });
+                let steer: LiveSteerFn = Arc::new(move |input: String| {
+                    let handle = handle.clone();
+                    let steer_tx = steer_tx.clone();
+                    Box::pin(async move {
+                        let _ = steer_tx.send(input);
+                        let final_msg = test_assistant("part1+part2");
+                        handle.push(AssistantMessageEvent::Done {
+                            reason: StopReason::Stop,
+                            message: final_msg.clone(),
+                        });
+                        handle.end(Some(final_msg));
+                        LiveSteerOutcome::Accepted
+                    })
+                });
+                Ok(Box::new(SteerableStream { inner, steer }) as Box<dyn ModelStream>)
+            })
+        });
+
+        let mut config =
+            AgentLoopConfig::new(Model::unknown(), AgentLoopConfig::default_convert_to_llm());
+        config.live_steer = Some(live_steer.clone());
+        let mut context = AgentContext {
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+        };
+
+        let driver = tokio::spawn({
+            let live_steer = live_steer.clone();
+            async move {
+                loop {
+                    let out = live_steer.try_steer("steer mid-turn".into()).await;
+                    if out == LiveSteerOutcome::Accepted {
+                        return out;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+
+        let emit: AgentEventSink = Arc::new(|_| Box::pin(async { Ok(()) }));
+        let final_msg =
+            stream_assistant_response(&mut context, &config, None, &emit, Some(&stream_fn))
+                .await
+                .expect("stream completes");
+
+        assert_eq!(driver.await.unwrap(), LiveSteerOutcome::Accepted);
+        assert_eq!(steer_rx.recv().await.as_deref(), Some("steer mid-turn"));
+        assert_eq!(context.messages.len(), 2);
+        match &context.messages[0] {
+            AgentMessage::Standard(Message::User(u)) => {
+                assert_eq!(u.content, UserContent::Text("steer mid-turn".into()));
+            }
+            other => panic!("expected steered user message first, got {other:?}"),
+        }
+        assert_eq!(context.messages[1], AgentMessage::from(final_msg));
+        // Guard cleared on stream exit.
+        assert_eq!(
+            live_steer.try_steer("after done".into()).await,
+            LiveSteerOutcome::Fallback
+        );
     }
 }
