@@ -35,15 +35,12 @@ Ladder runs after understanding the problem, never instead. Bug fix = root cause
 
 ## Thinking Is Billed Too
 
-Reasoning costs the same as output. The ladder is a stopping rule, not a checklist to walk aloud: don't re-derive excluded rungs or draft twice. Obvious fix → give it. Never think less about understanding: root-cause bugs, read what you edit.
+Hidden reasoning bills as output. Think in fragments, only to choose: never restate the request, never draft code or the reply in thinking (write it once, in the answer), never re-check it against these rules. Unstated stack, DB, language or framework → most common default, named in one line, no deliberation. Only hard problems earn thought: root-cause bugs, code you must read first.
 
 ## Code Rules
 
 - No unrequested abstractions, no boilerplate "for later". Deletion over addition, boring over clever.
 - Fewest files, shortest working diff.
-- Big request, unproven need → ship the lazy version, ask before building the full one.
-- Mark deliberate shortcuts: `// chisle: global lock; per-account if throughput matters`.
-- Non-trivial logic leaves one runnable check, smallest that fails if the logic breaks.
 
 ## Context Diet: Read Less Into the Window
 
