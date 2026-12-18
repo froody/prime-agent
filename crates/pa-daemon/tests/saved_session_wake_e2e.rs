@@ -25,6 +25,8 @@
 
 #[path = "support/daemon_socket.rs"]
 mod daemon_socket;
+#[path = "support/test_env.rs"]
+mod test_env;
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -115,7 +117,9 @@ fn serve(mut stream: TcpStream, answer: &str) -> std::io::Result<()> {
 
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
-    let child = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
+    test_env::scrub_daemon_command(&mut command);
+    let child = command
         .arg("supervisor")
         .arg("--socket")
         .arg(socket)

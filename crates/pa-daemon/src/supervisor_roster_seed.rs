@@ -587,13 +587,16 @@ pub(crate) mod tests {
         let child_file = sessions_dir.join("sub-9.jsonl");
         write_display_file(&root_file, "/the/root/cwd");
         write_display_file(&child_file, "/the/real/cwd");
-        let supervisor = Arc::new(
-            Supervisor::new(crate::supervisor::SupervisorOptions {
-                socket_path: dir.join("daemon.sock"),
-                agent_dir,
-            })
-            .expect("supervisor"),
-        );
+        let supervisor = {
+            let _env = crate::test_support::KernelEnvOverride::clean_daemon_env(&[]);
+            Arc::new(
+                Supervisor::new(crate::supervisor::SupervisorOptions {
+                    socket_path: dir.join("daemon.sock"),
+                    agent_dir,
+                })
+                .expect("supervisor"),
+            )
+        };
         (dir, supervisor, root_file, child_file)
     }
 

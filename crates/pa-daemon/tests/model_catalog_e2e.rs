@@ -6,6 +6,8 @@
 
 #[path = "support/daemon_socket.rs"]
 mod daemon_socket;
+#[path = "support/test_env.rs"]
+mod test_env;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -30,7 +32,9 @@ impl Drop for Supervisor {
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
     std::fs::create_dir_all(agent_dir).expect("agent dir");
-    let child = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
+    test_env::scrub_daemon_command(&mut command);
+    let child = command
         .arg("supervisor")
         .arg("--socket")
         .arg(socket)

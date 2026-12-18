@@ -200,11 +200,45 @@ impl FileReadCounter {
     }
 }
 
-/// Scoped process-env overrides for the live-kernel tests: applied on
+/// Ambient AWS/Bedrock credential and profile env vars that can leak from an
+/// interactive shell into model-catalog or auth resolution tests.
+#[cfg(test)]
+const AMBIENT_AWS_ENV_VARS: &[&str] = &[
+    "AWS_PROFILE",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+];
+
+/// `PRIME_AGENT_*` vars intentionally preserved across ambient-env scrubbing:
+/// safety guards (`.cargo/config.toml`), explicit kernel overrides, and
+/// telemetry toggles (scrubbed separately by telemetry-specific tests).
+#[cfg(test)]
+const PRESERVED_PRIME_AGENT_ENV_VARS: &[&str] = &[
+    "PRIME_AGENT_REFUSE_ACCOUNT_KERNEL_VENV",
+    "PRIME_AGENT_KERNEL_PYTHON",
+    "PRIME_AGENT_KERNEL_VENV",
+    "PRIME_AGENT_TELEMETRY",
+];
+
+#[cfg(test)]
+fn is_ambient_daemon_env_var(key: &str) -> bool {
+    (key.starts_with("PRIME_AGENT_") && !PRESERVED_PRIME_AGENT_ENV_VARS.contains(&key))
+        || key.starts_with("RLM_")
+        || AMBIENT_AWS_ENV_VARS.contains(&key)
+}
+
+/// Scoped process-env overrides for the daemon tests: applied on
 /// construction, restored on drop, under the crate-wide env lock.
 #[cfg(test)]
 pub(crate) struct KernelEnvOverride {
-    saved: Vec<(String, Option<String>)>,
+    saved: Vec<(String, Option<std::ffi::OsString>)>,
     _env_lock: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -216,7 +250,7 @@ impl KernelEnvOverride {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let saved = pairs
             .iter()
-            .map(|(key, _)| ((*key).to_string(), std::env::var(key).ok()))
+            .map(|(key, _)| ((*key).to_string(), std::env::var_os(key)))
             .collect();
         for (key, value) in pairs {
             match value {
@@ -228,6 +262,70 @@ impl KernelEnvOverride {
             saved,
             _env_lock: env_lock,
         }
+    }
+
+    /// Scrub leaked live-session `PRIME_AGENT_*` (preserving safety/kernel/telemetry
+    /// knobs), `RLM_*`, and ambient AWS credential vars, then apply `extra`.
+    pub(crate) fn clean_daemon_env(extra: &[(&str, Option<String>)]) -> Self {
+        let env_lock = TELEMETRY_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ambient: Vec<String> = std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter(|k| is_ambient_daemon_env_var(k))
+            .collect();
+        ambient.sort();
+        let mut saved: Vec<(String, Option<std::ffi::OsString>)> = ambient
+            .iter()
+            .map(|key| (key.clone(), std::env::var_os(key)))
+            .collect();
+        for (key, _) in extra {
+            if !saved.iter().any(|(existing, _)| existing == key) {
+                saved.push(((*key).to_string(), std::env::var_os(key)));
+            }
+        }
+        for key in &ambient {
+            std::env::remove_var(key);
+        }
+        for (key, value) in extra {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        KernelEnvOverride {
+            saved,
+            _env_lock: env_lock,
+        }
+    }
+
+    /// Scrub ambient daemon/RLM/AWS env vars and wire a live kernel without
+    /// weakening `PRIME_AGENT_REFUSE_ACCOUNT_KERNEL_VENV`: honors an explicit
+    /// `PRIME_AGENT_KERNEL_PYTHON` or `PRIME_AGENT_KERNEL_VENV`, else reuses an
+    /// existing account kernel python read-only, else points
+    /// `PRIME_AGENT_KERNEL_VENV` at `scratch_venv`.
+    pub(crate) fn for_live_kernel(scratch_venv: &std::path::Path) -> Self {
+        let mut guard = Self::clean_daemon_env(&[]);
+        // Inspect kernel vars only after holding `TELEMETRY_ENV_MUTEX` so a
+        // sibling test's temporary override cannot race this check.
+        let has_python =
+            std::env::var_os("PRIME_AGENT_KERNEL_PYTHON").is_some_and(|value| !value.is_empty());
+        let has_venv =
+            std::env::var_os("PRIME_AGENT_KERNEL_VENV").is_some_and(|value| !value.is_empty());
+        if !has_python && !has_venv {
+            let (key, value) = match live_kernel_python() {
+                Some(python) => ("PRIME_AGENT_KERNEL_PYTHON", python.display().to_string()),
+                None => (
+                    "PRIME_AGENT_KERNEL_VENV",
+                    scratch_venv.display().to_string(),
+                ),
+            };
+            if !guard.saved.iter().any(|(existing, _)| existing == key) {
+                guard.saved.push((key.to_string(), std::env::var_os(key)));
+            }
+            std::env::set_var(key, value);
+        }
+        guard
     }
 }
 
@@ -246,6 +344,12 @@ impl Drop for KernelEnvOverride {
 /// The kernel python for the live-kernel tests (skipped without one).
 #[cfg(test)]
 pub(crate) fn live_kernel_python() -> Option<std::path::PathBuf> {
+    if let Some(explicit) = std::env::var_os("PRIME_AGENT_KERNEL_PYTHON") {
+        let path = std::path::PathBuf::from(explicit);
+        if path.exists() {
+            return Some(path);
+        }
+    }
     let candidate = std::path::PathBuf::from(std::env::var("HOME").map_or_else(
         |_| "/home/ubuntu/.prime/agent/kernel-venv/bin/python".to_string(),
         |home| format!("{home}/.prime/agent/kernel-venv/bin/python"),
@@ -255,4 +359,36 @@ pub(crate) fn live_kernel_python() -> Option<std::path::PathBuf> {
     }
     eprintln!("kernel python {candidate:?} not found; skipping live kernel test");
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_daemon_env_scrubs_ambient_vars_and_preserves_kernel_guard() {
+        assert!(is_ambient_daemon_env_var("PRIME_AGENT_SESSION_DIR"));
+        assert!(is_ambient_daemon_env_var(
+            "PRIME_AGENT_INTERNAL_DAEMON_WORKER"
+        ));
+        assert!(is_ambient_daemon_env_var("RLM_SESSION_ID"));
+        assert!(is_ambient_daemon_env_var("AWS_PROFILE"));
+        assert!(!is_ambient_daemon_env_var(
+            "PRIME_AGENT_REFUSE_ACCOUNT_KERNEL_VENV"
+        ));
+        assert!(!is_ambient_daemon_env_var("PRIME_AGENT_KERNEL_PYTHON"));
+        assert!(!is_ambient_daemon_env_var("PRIME_AGENT_KERNEL_VENV"));
+        assert!(!is_ambient_daemon_env_var("PRIME_AGENT_TELEMETRY"));
+
+        let expected_guard = std::env::var_os("PRIME_AGENT_REFUSE_ACCOUNT_KERNEL_VENV");
+        let _clean = KernelEnvOverride::clean_daemon_env(&[]);
+        assert_eq!(std::env::var_os("PRIME_AGENT_SESSION_DIR"), None);
+        assert_eq!(std::env::var_os("PRIME_AGENT_INTERNAL_DAEMON_WORKER"), None);
+        assert_eq!(std::env::var_os("RLM_SESSION_ID"), None);
+        assert_eq!(std::env::var_os("AWS_PROFILE"), None);
+        assert_eq!(
+            std::env::var_os("PRIME_AGENT_REFUSE_ACCOUNT_KERNEL_VENV"),
+            expected_guard
+        );
+    }
 }

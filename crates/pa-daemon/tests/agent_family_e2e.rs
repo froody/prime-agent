@@ -22,6 +22,9 @@
 )]
 #![cfg(unix)]
 
+#[path = "support/test_env.rs"]
+mod test_env;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -82,7 +85,9 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
     let log_file = std::fs::File::create(socket.with_extension("daemon.log")).expect("log file");
     let log_err = log_file.try_clone().expect("clone log file");
-    let child = Command::new(binary)
+    let mut command = Command::new(binary);
+    test_env::scrub_daemon_command(&mut command);
+    let child = command
         .arg("supervisor")
         .arg("--socket")
         .arg(socket)

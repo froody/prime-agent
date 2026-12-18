@@ -348,6 +348,7 @@ fn model_details_match_the_separate_model_reads() {
 
 #[test]
 fn the_startup_chain_refuses_models_outside_the_allowlist() {
+    let _env = crate::test_support::KernelEnvOverride::clean_daemon_env(&[]);
     let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
@@ -896,6 +897,7 @@ async fn a_replacement_re_clamps_the_thinking_level_against_the_restored_model()
 
 #[test]
 fn switch_model_never_poisons_the_selection_with_a_refused_candidate() {
+    let _env = crate::test_support::KernelEnvOverride::clean_daemon_env(&[]);
     let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");

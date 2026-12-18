@@ -53,7 +53,8 @@ struct Family {
 /// under `session-artifacts/<parent id>/`), linked by spawn records.
 fn family() -> Family {
     let dir = tempfile::TempDir::new().unwrap();
-    let agent = dir.path().join("agent");
+    let root_dir = dir.path().canonicalize().unwrap();
+    let agent = root_dir.join("agent");
     let root = agent.join("sessions").join("root.jsonl");
     let child = agent.join("session-artifacts/root/sub-c/child.jsonl");
     let grandchild = agent.join("session-artifacts/child/sub-g/grandchild.jsonl");
@@ -85,10 +86,12 @@ fn family() -> Family {
 }
 
 fn supervisor_over(family: &Family) -> Arc<Supervisor> {
+    let _env = crate::test_support::KernelEnvOverride::clean_daemon_env(&[]);
+    let root_dir = family.dir.path().canonicalize().unwrap();
     Arc::new(
         Supervisor::new(SupervisorOptions {
-            socket_path: family.dir.path().join("daemon.sock"),
-            agent_dir: family.dir.path().join("agent"),
+            socket_path: root_dir.join("daemon.sock"),
+            agent_dir: root_dir.join("agent"),
         })
         .expect("supervisor"),
     )

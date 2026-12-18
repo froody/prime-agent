@@ -285,6 +285,7 @@ fn an_explicit_key_serves_only_the_provider_it_was_configured_for() {
 /// selection settles on: the saved-model restore picks the provider.
 #[test]
 fn an_explicit_key_without_a_provider_binds_after_the_restore() {
+    let _env = crate::test_support::KernelEnvOverride::clean_daemon_env(&[]);
     let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);

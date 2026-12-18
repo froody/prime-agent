@@ -167,7 +167,7 @@ async fn handshake_channel_stays_private_until_auth_answers() {
 /// boundary can refuse scoped aborts for every worker that did not.
 #[tokio::test]
 async fn the_scoped_abort_gate_reads_the_workers_own_advertisement() {
-    let dir = std::env::temp_dir().join(format!("pa-handshake-{}", uuid::Uuid::new_v4()));
+    let dir = Path::new("/tmp").join(format!("pa-hs-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     pa_core::platform::perms::restrict_dir(&dir).unwrap();
     let socket_path = dir.join("worker.sock");

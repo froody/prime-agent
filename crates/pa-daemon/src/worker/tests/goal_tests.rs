@@ -190,6 +190,7 @@ async fn compact_with_paused_goal_never_continues() {
 #[tokio::test]
 async fn goal_turn_end_loop_runs_to_completion() {
     let dir = std::env::temp_dir().join(format!("pa-worker-goal-loop-{}", uuid::Uuid::new_v4()));
+    let _env = crate::test_support::KernelEnvOverride::for_live_kernel(&dir.join("kernel-venv"));
     std::fs::create_dir_all(&dir).unwrap();
     pa_core::platform::perms::restrict_dir(&dir).unwrap();
     let config = WorkerConfig {

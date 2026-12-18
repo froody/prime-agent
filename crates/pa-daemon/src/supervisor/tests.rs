@@ -1343,7 +1343,10 @@ async fn the_child_admission_records_the_delegation_effort_on_the_edge() {
 
 #[tokio::test]
 async fn adoption_settles_then_seeds_the_roster_once() {
-    let dir = std::env::temp_dir().join(format!("pa-adopt-seed-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("pa-adopt-seed-{}", uuid::Uuid::new_v4()));
     let agent_dir = dir.join("agent");
     let sessions_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).unwrap();
@@ -1356,13 +1359,16 @@ async fn adoption_settles_then_seeds_the_roster_once() {
         )
         .unwrap();
     }
-    let supervisor = Arc::new(
-        Supervisor::new(SupervisorOptions {
-            socket_path: dir.join("daemon.sock"),
-            agent_dir: agent_dir.clone(),
-        })
-        .unwrap(),
-    );
+    let supervisor = {
+        let _env = crate::test_support::KernelEnvOverride::clean_daemon_env(&[]);
+        Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.join("daemon.sock"),
+                agent_dir: agent_dir.clone(),
+            })
+            .unwrap(),
+        )
+    };
     let ledger = crate::rlm_ledger::RlmSpawnLedger::new(&agent_dir, &sessions_dir, |_| {});
     ledger
         .append_spawn(&crate::rlm_ledger::RlmSpawnInput {

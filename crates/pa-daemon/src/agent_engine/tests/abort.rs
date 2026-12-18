@@ -508,12 +508,11 @@ fn abort_in_flight_turn_cancels_a_running_kernel_cell() {
     let Some(kernel_python) = live_kernel_python() else {
         return;
     };
-    let _env = KernelEnvOverride::apply(&[
+    let _env = KernelEnvOverride::clean_daemon_env(&[
         (
             "PRIME_AGENT_KERNEL_PYTHON",
             Some(kernel_python.display().to_string()),
         ),
-        ("PRIME_AGENT_CODING_AGENT_DIR", None),
         ("PRIME_API_KEY", None),
     ]);
     let dir = crate::test_support::restricted_temp_dir();

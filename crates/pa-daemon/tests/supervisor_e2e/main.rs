@@ -24,6 +24,8 @@
 
 #[path = "../support/daemon_socket.rs"]
 mod daemon_socket;
+#[path = "../support/test_env.rs"]
+mod test_env;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -79,6 +81,7 @@ fn spawn_daemon_with_env(
 ) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
     let mut command = Command::new(binary);
+    test_env::scrub_daemon_command(&mut command);
     command
         .current_dir(cwd)
         .arg("supervisor")

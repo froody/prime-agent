@@ -1101,6 +1101,8 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir =
             std::env::temp_dir().join(format!("pa-worker-roster-hook-{}", uuid::Uuid::new_v4()));
+        let _env =
+            crate::test_support::KernelEnvOverride::for_live_kernel(&dir.join("kernel-venv"));
         std::fs::create_dir_all(dir.join("agent")).unwrap();
         let config = WorkerConfig {
             socket_path: dir.join("worker.sock"),
@@ -1190,6 +1192,8 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir =
             std::env::temp_dir().join(format!("pa-worker-cell-hold-{}", uuid::Uuid::new_v4()));
+        let _env =
+            crate::test_support::KernelEnvOverride::for_live_kernel(&dir.join("kernel-venv"));
         std::fs::create_dir_all(dir.join("agent")).unwrap();
         // A short cell wait budget so the sleeping cell auto-backgrounds
         // instead of holding the turn.
