@@ -97,13 +97,30 @@ struct GitUpdateTarget {
     fetch_args: Vec<String>,
 }
 
-fn get_local_git_update_target(installed_path: &Path) -> GitUpdateTarget {
-    let upstream = run_command_capture(
+fn run_read_only_git_probe(
+    installed_path: &Path,
+    probe_args: &[&str],
+    timeout: Option<std::time::Duration>,
+) -> Result<String> {
+    let mut args: Vec<&str> = Vec::with_capacity(
+        crate::session::manager::READ_ONLY_GIT_OVERRIDES.len() + probe_args.len(),
+    );
+    args.extend_from_slice(crate::session::manager::READ_ONLY_GIT_OVERRIDES);
+    args.extend_from_slice(probe_args);
+    run_command_capture(
         "git",
-        &["rev-parse", "--abbrev-ref", "@{upstream}"],
+        &args,
         Some(installed_path),
+        timeout,
+        crate::session::manager::READ_ONLY_GIT_ENV,
+    )
+}
+
+fn get_local_git_update_target(installed_path: &Path) -> GitUpdateTarget {
+    let upstream = run_read_only_git_probe(
+        installed_path,
+        &["rev-parse", "--abbrev-ref", "@{upstream}"],
         Some(std::time::Duration::from_millis(NETWORK_TIMEOUT_MS)),
-        &[],
     );
     let trimmed_upstream = upstream.unwrap_or_default();
     if let Some(branch) = trimmed_upstream.strip_prefix("origin/") {
@@ -127,12 +144,10 @@ fn get_local_git_update_target(installed_path: &Path) -> GitUpdateTarget {
         &["remote", "set-head", "origin", "-a"],
         Some(installed_path),
     );
-    let origin_head_ref = run_command_capture(
-        "git",
+    let origin_head_ref = run_read_only_git_probe(
+        installed_path,
         &["symbolic-ref", "refs/remotes/origin/HEAD"],
-        Some(installed_path),
         Some(std::time::Duration::from_millis(NETWORK_TIMEOUT_MS)),
-        &[],
     )
     .unwrap_or_default();
     let branch = origin_head_ref
@@ -186,20 +201,9 @@ pub fn update_git(
     )?;
 
     let timeout = Some(std::time::Duration::from_millis(NETWORK_TIMEOUT_MS));
-    let local_head = run_command_capture(
-        "git",
-        &["rev-parse", "HEAD"],
-        Some(&target_dir),
-        timeout,
-        &[],
-    )?;
-    let target_head = run_command_capture(
-        "git",
-        &["rev-parse", &target.git_ref],
-        Some(&target_dir),
-        timeout,
-        &[],
-    )?;
+    let local_head = run_read_only_git_probe(&target_dir, &["rev-parse", "HEAD"], timeout)?;
+    let target_head =
+        run_read_only_git_probe(&target_dir, &["rev-parse", &target.git_ref], timeout)?;
     if local_head != target_head {
         run_command(
             "git",
@@ -224,13 +228,8 @@ pub fn update_git(
 /// True when the remote head differs from the local HEAD (network probe).
 pub fn git_has_available_update(installed_path: &Path) -> bool {
     let timeout = Some(std::time::Duration::from_millis(NETWORK_TIMEOUT_MS));
-    let Ok(local_head) = run_command_capture(
-        "git",
-        &["rev-parse", "HEAD"],
-        Some(installed_path),
-        timeout,
-        &[],
-    ) else {
+    let Ok(local_head) = run_read_only_git_probe(installed_path, &["rev-parse", "HEAD"], timeout)
+    else {
         return false;
     };
     let Ok(remote_head) = get_remote_git_head(installed_path) else {
@@ -275,12 +274,10 @@ fn first_head_commit(output: &str) -> Option<String> {
 
 /// `refs/heads/<branch>` for the tracked upstream branch, if any.
 fn get_git_upstream_ref(installed_path: &Path) -> Option<String> {
-    let upstream = run_command_capture(
-        "git",
+    let upstream = run_read_only_git_probe(
+        installed_path,
         &["rev-parse", "--abbrev-ref", "@{upstream}"],
-        Some(installed_path),
         Some(std::time::Duration::from_millis(NETWORK_TIMEOUT_MS)),
-        &[],
     )
     .ok()?;
     let branch = upstream.trim().strip_prefix("origin/")?;

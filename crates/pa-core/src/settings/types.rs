@@ -516,6 +516,19 @@ pub struct Settings {
     /// Python kernel. Unset preserves inherited environment variables. Global-only.
     #[serde(alias = "shell_environment_policy")]
     pub shell_environment_policy: Option<ShellEnvironmentPolicy>,
+    /// Opt-in repository trust gate (`false` by default). When `true`, project
+    /// `AGENTS.md`/`CLAUDE.md` files and repo-local skills/prompts only load if
+    /// `cwd` is inside a path listed in `trustedProjects` / `repoTrust`. Global-only.
+    #[serde(alias = "require_repo_trust")]
+    pub require_repo_trust: Option<bool>,
+    /// Global list of trusted repository roots (paths or ancestor directories,
+    /// `~`-prefixed paths supported). Global-only.
+    #[serde(alias = "trusted_projects")]
+    pub trusted_projects: Option<Vec<String>>,
+    /// Structured global repo-trust configuration (`requireTrust`,
+    /// `trustedProjects`). Global-only.
+    #[serde(alias = "repo_trust")]
+    pub repo_trust: Option<RepoTrustSettings>,
     /// Unknown keys survive load/save round-trips (forward compatibility).
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -625,6 +638,35 @@ pub struct ShellEnvironmentPolicy {
     pub include_only: Vec<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub set: std::collections::BTreeMap<String, String>,
+}
+
+/// Whether repository-local instructions (`AGENTS.md`, `CLAUDE.md`) and
+/// project-scoped skills/prompts are trusted to load for the current workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoTrust {
+    Trusted,
+    Untrusted,
+}
+
+/// Global-only repository trust settings (`settings.repoTrust` /
+/// `settings.repo_trust`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoTrustSettings {
+    #[serde(
+        default,
+        alias = "requireTrust",
+        alias = "requireRepoTrust",
+        alias = "require_repo_trust",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub require_trust: Option<bool>,
+    #[serde(
+        default,
+        alias = "trustedProjects",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub trusted_projects: Vec<String>,
 }
 
 /// What a decision-powered intervention does when the decision model call fails,

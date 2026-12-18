@@ -290,13 +290,7 @@ const SNAPSHOT_EXCLUDES: [&str; 6] = [
 ///
 /// `.gitattributes` clean/process filters still run on modified tracked files, in the
 /// repository and inside its submodules; no flag disables them.
-const SNAPSHOT_GIT_OVERRIDES: [&str; 5] = [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "diff.autoRefreshIndex=false",
-    "--no-optional-locks",
-];
+const SNAPSHOT_GIT_OVERRIDES: &[&str] = crate::session::manager::READ_ONLY_GIT_OVERRIDES;
 
 /// `--ignore-submodules=none` keeps submodule edits and gitlink bumps visible
 /// to the status probe whatever the repository's ignore keys say.

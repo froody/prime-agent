@@ -281,6 +281,25 @@ pub struct LoadSkillsFromDirResult {
 /// - recurse into subdirectories looking for SKILL.md
 #[must_use]
 pub fn load_skills_from_dir(dir: &Path, source: &str) -> LoadSkillsFromDirResult {
+    load_skills_from_dir_for_trust(dir, source, crate::settings::RepoTrust::Trusted)
+}
+
+/// Like [`load_skills_from_dir`], but skips project-scoped directories when the
+/// repository trust gate reports [`crate::settings::RepoTrust::Untrusted`].
+#[must_use]
+pub fn load_skills_from_dir_for_trust(
+    dir: &Path,
+    source: &str,
+    repo_trust: crate::settings::RepoTrust,
+) -> LoadSkillsFromDirResult {
+    if repo_trust == crate::settings::RepoTrust::Untrusted
+        && scope_for_source(source) == SourceScope::Project
+    {
+        return LoadSkillsFromDirResult {
+            skills: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+    }
     let state = DiscoveryState {
         root: dir.to_path_buf(),
         lines: Vec::new(),
@@ -484,5 +503,32 @@ mod tests {
         write_skill(&dir.path().join("group/visible-demo"), "visible-demo");
 
         assert_eq!(skill_names(dir.path()), vec!["visible-demo"]);
+    }
+
+    #[test]
+    fn untrusted_repo_trust_skips_project_skill_discovery_but_allows_user_skills() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        write_skill(&dir.path().join("demo-skill"), "demo-skill");
+
+        let blocked = load_skills_from_dir_for_trust(
+            dir.path(),
+            "project",
+            crate::settings::RepoTrust::Untrusted,
+        );
+        assert!(blocked.skills.is_empty());
+
+        let allowed_user = load_skills_from_dir_for_trust(
+            dir.path(),
+            "user",
+            crate::settings::RepoTrust::Untrusted,
+        );
+        assert_eq!(allowed_user.skills.len(), 1);
+
+        let allowed_trusted = load_skills_from_dir_for_trust(
+            dir.path(),
+            "project",
+            crate::settings::RepoTrust::Trusted,
+        );
+        assert_eq!(allowed_trusted.skills.len(), 1);
     }
 }

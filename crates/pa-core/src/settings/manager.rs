@@ -10,8 +10,9 @@ use super::load::from_value_lenient;
 use super::merge::{deep_merge, migrate};
 use super::storage::{SettingsScope, SettingsStorage};
 use super::types::{
-    HooksSettings, InterventionsSettings, QueueModeSetting, Settings, ShellEnvironmentPolicy,
-    ThinkingLevelSetting, TransportSetting, UpdateChannel, DEFAULT_MAX_GOAL_CONTINUATIONS,
+    HooksSettings, InterventionsSettings, QueueModeSetting, RepoTrust, Settings,
+    ShellEnvironmentPolicy, ThinkingLevelSetting, TransportSetting, UpdateChannel,
+    DEFAULT_MAX_GOAL_CONTINUATIONS,
 };
 
 pub const RECENT_MODELS_LIMIT: usize = 20;
@@ -671,6 +672,56 @@ impl SettingsManager {
         self.global.shell_environment_policy.clone()
     }
 
+    /// Whether the opt-in repository trust gate is enabled in global settings
+    /// (`false` by default). Project settings cannot override this.
+    #[must_use]
+    pub fn requires_repo_trust(&self) -> bool {
+        self.global
+            .require_repo_trust
+            .or_else(|| {
+                self.global
+                    .repo_trust
+                    .as_ref()
+                    .and_then(|trust| trust.require_trust)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Global-only list of trusted project roots (`trustedProjects` plus
+    /// `repoTrust.trustedProjects`).
+    #[must_use]
+    pub fn trusted_projects(&self) -> Vec<String> {
+        let mut projects = self.global.trusted_projects.clone().unwrap_or_default();
+        if let Some(repo_trust) = &self.global.repo_trust {
+            projects.extend(repo_trust.trusted_projects.iter().cloned());
+        }
+        projects
+    }
+
+    /// Evaluate repository trust for `cwd` against global settings.
+    ///
+    /// Returns [`RepoTrust::Trusted`] when `requireRepoTrust` is `false`/unset
+    /// or when `cwd` equals or lies inside any entry in `trustedProjects`.
+    #[must_use]
+    pub fn repo_trust_for(&self, cwd: &std::path::Path) -> RepoTrust {
+        if !self.requires_repo_trust() {
+            return RepoTrust::Trusted;
+        }
+        let cwd_canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        for raw in self.trusted_projects() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = expand_trusted_project_path(trimmed);
+            let trusted_canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+            if path_is_within(&cwd_canonical, &trusted_canonical) {
+                return RepoTrust::Trusted;
+            }
+        }
+        RepoTrust::Untrusted
+    }
+
     /// The daemon-level model allowlist (settings `allowedModels`), enforced at every
     /// daemon model resolution — a model outside fails loudly, never a fallback.
     /// Rust-only guardrail; `None` is unrestricted; global scope only, so a project
@@ -1249,8 +1300,36 @@ fn load_scope(
         settings.mcp_catalog_sources = None;
         settings.hooks = None;
         settings.shell_environment_policy = None;
+        settings.require_repo_trust = None;
+        settings.trusted_projects = None;
+        settings.repo_trust = None;
     }
     (settings, Some(migrated), None)
+}
+
+fn expand_trusted_project_path(raw: &str) -> std::path::PathBuf {
+    if raw == "~" {
+        return pa_types::platform::home_dir().unwrap_or_else(|| std::path::PathBuf::from(raw));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = pa_types::platform::home_dir() {
+            return home.join(rest);
+        }
+    }
+    std::path::PathBuf::from(raw)
+}
+
+fn path_is_within(candidate: &std::path::Path, root: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        let candidate_lower = candidate.to_string_lossy().to_lowercase();
+        let root_lower = root.to_string_lossy().to_lowercase();
+        std::path::Path::new(&candidate_lower).starts_with(std::path::Path::new(&root_lower))
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(root)
+    }
 }
 
 #[cfg(test)]

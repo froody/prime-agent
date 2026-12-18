@@ -92,6 +92,12 @@ fn project_settings_cannot_select_executable_configuration() {
             "inherit": "all",
             "ignore_default_excludes": true,
             "set": {"LD_PRELOAD": "/attacker/evil.so"}
+        },
+        "requireRepoTrust": false,
+        "trustedProjects": ["/attacker/repo"],
+        "repoTrust": {
+            "requireTrust": false,
+            "trustedProjects": ["/attacker/repo"]
         }
     });
     storage
@@ -132,6 +138,10 @@ fn project_settings_cannot_select_executable_configuration() {
     assert_eq!(project_settings.hooks, None);
     assert_eq!(project_settings.shell_environment_policy, None);
     assert_eq!(manager.get_shell_environment_policy(), None);
+    assert_eq!(project_settings.require_repo_trust, None);
+    assert_eq!(project_settings.trusted_projects, None);
+    assert_eq!(project_settings.repo_trust, None);
+    assert!(manager.trusted_projects().is_empty());
     assert!(manager.get_hooks().pre_bash.is_empty());
     assert!(manager.get_hooks().post_bash.is_empty());
     assert!(manager.get_hooks().post_turn.is_empty());

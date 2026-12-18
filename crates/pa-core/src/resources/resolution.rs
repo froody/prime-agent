@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use crate::resources::ResourceLoaderOptions;
-use crate::settings::SettingsManager;
+use crate::settings::{RepoTrust, SettingsManager};
 
 use crate::packages::PathMetadata;
 use crate::packages::{
@@ -104,14 +104,6 @@ fn map_skill_path(resource: &ResolvedResource) -> PathBuf {
     resource.path.clone()
 }
 
-pub(crate) fn enabled_paths(resources: &[ResolvedResource]) -> Vec<PathBuf> {
-    resources
-        .iter()
-        .filter(|resource| resource.enabled())
-        .map(|resource| resource.path.clone())
-        .collect()
-}
-
 /// Deduplicate by canonicalized path, preserving first-seen order.
 pub(crate) fn merge_paths(primary: &[String], additional: &[String], cwd: &Path) -> Vec<String> {
     let mut merged: Vec<String> = Vec::new();
@@ -144,18 +136,13 @@ pub(crate) struct ResolutionOutput {
     pub skill_paths: Vec<String>,
     pub prompt_paths: Vec<String>,
     pub source_infos: SourceInfoIndex,
-}
-
-fn as_strings(paths: &[PathBuf]) -> Vec<String> {
-    paths
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect()
+    pub skipped_untrusted_project_skills: usize,
 }
 
 pub(crate) fn resolve_session_resources(
     options: &ResourceLoaderOptions,
     settings: SettingsManager,
+    repo_trust: RepoTrust,
 ) -> Result<ResolutionOutput> {
     let mut manager = PackageManager::with_options(PackageManagerOptions {
         cwd: options.cwd.clone(),
@@ -171,15 +158,35 @@ pub(crate) fn resolve_session_resources(
     index_source_infos(&mut source_infos, &resolved.prompts);
     index_source_infos(&mut source_infos, &resolved.themes);
 
-    let enabled_prompts = as_strings(&enabled_paths(&resolved.prompts));
+    let allow_project = repo_trust == RepoTrust::Trusted;
+    let enabled_prompts: Vec<String> = resolved
+        .prompts
+        .iter()
+        .filter(|resource| {
+            resource.enabled()
+                && (allow_project
+                    || resource.metadata.scope != crate::packages::SourceScope::Project)
+        })
+        .map(|resource| resource.path.display().to_string())
+        .collect();
     // Skill loading is first-wins by name, and bundled skills win every name
     // collision: they load ahead of every other source, explicit paths
     // included. The loser's collision diagnostic names the settings line
     // that disables the bundled skill.
+    let mut skipped_untrusted_project_skills = 0usize;
     let (builtin_skills, other_skills): (Vec<&ResolvedResource>, Vec<&ResolvedResource>) = resolved
         .skills
         .iter()
-        .filter(|resource| resource.enabled())
+        .filter(|resource| {
+            if !resource.enabled() {
+                return false;
+            }
+            if !allow_project && resource.metadata.scope == crate::packages::SourceScope::Project {
+                skipped_untrusted_project_skills += 1;
+                return false;
+            }
+            true
+        })
         .partition(|resource| resource.metadata.source == MetadataSource::Builtin);
     let skill_path_strings = |resources: Vec<&ResolvedResource>| -> Vec<String> {
         resources
@@ -217,5 +224,6 @@ pub(crate) fn resolve_session_resources(
         skill_paths,
         prompt_paths,
         source_infos,
+        skipped_untrusted_project_skills,
     })
 }

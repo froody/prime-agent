@@ -76,6 +76,12 @@ const KNOWN_FIELDS: &[&str] = &[
     "hooks",
     "shellEnvironmentPolicy",
     "shell_environment_policy",
+    "requireRepoTrust",
+    "require_repo_trust",
+    "trustedProjects",
+    "trusted_projects",
+    "repoTrust",
+    "repo_trust",
 ];
 
 /// Extract each known field independently; ignore fields whose JSON type does not match the Rust

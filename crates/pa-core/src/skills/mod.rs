@@ -16,7 +16,7 @@ pub const MAX_NAME_LENGTH: usize = 64;
 pub const MAX_DESCRIPTION_LENGTH: usize = 1024;
 
 pub use diagnostics::{ResourceCollision, ResourceDiagnostic};
-pub use discovery::load_skills_from_dir;
+pub use discovery::{load_skills_from_dir, load_skills_from_dir_for_trust};
 pub use loader::{load_skills, LoadSkillsOptions, LoadSkillsResult};
 pub use pa_types::slash_commands::parse_slash_command;
 pub use prompt_templates::{

@@ -37,11 +37,26 @@ fn load_context_file_from_dir(dir: &Path) -> Option<ContextFile> {
 /// Load the global (agentDir) context file first, then the nearest-to-root ancestor chain of cwd.
 #[must_use]
 pub fn load_project_context_files(cwd: &Path, agent_dir: &Path) -> Vec<ContextFile> {
+    load_project_context_files_for_trust(cwd, agent_dir, RepoTrust::Trusted)
+}
+
+/// Load context files honoring the repository trust gate: global `agent_dir`
+/// instructions always load, while `cwd` and ancestor project `AGENTS.md` /
+/// `CLAUDE.md` files load only when `repo_trust == RepoTrust::Trusted`.
+#[must_use]
+pub fn load_project_context_files_for_trust(
+    cwd: &Path,
+    agent_dir: &Path,
+    repo_trust: RepoTrust,
+) -> Vec<ContextFile> {
     let mut context_files = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     if let Some(global) = load_context_file_from_dir(agent_dir) {
         seen.insert(global.path.clone());
         context_files.push(global);
+    }
+    if repo_trust == RepoTrust::Untrusted {
+        return context_files;
     }
 
     // Walk cwd upward, collecting context files; root-most first in output.
@@ -76,7 +91,7 @@ pub use skill_status::{SkillState, SkillStatus};
 use anyhow::Result;
 
 use crate::packages::BundledSkillsDir;
-use crate::settings::{ContextSearchPolicy, SettingsManager};
+use crate::settings::{ContextSearchPolicy, RepoTrust, SettingsManager};
 
 #[derive(Debug, Default)]
 pub struct LoadedResources {
@@ -161,7 +176,8 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
         .take()
         .unwrap_or_else(|| SettingsManager::create(&options.cwd, &options.agent_dir));
     let context_search_policy = settings.get_context_search_policy();
-    let resolution = resolution::resolve_session_resources(&options, settings)?;
+    let repo_trust = settings.repo_trust_for(&options.cwd);
+    let resolution = resolution::resolve_session_resources(&options, settings, repo_trust)?;
 
     let mut resources = LoadedResources::default();
 
@@ -206,6 +222,18 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
     resources
         .skill_diagnostics
         .extend(resolution.resolved.diagnostics.clone());
+    if resolution.skipped_untrusted_project_skills > 0 {
+        resources
+            .skill_diagnostics
+            .push(ResourceDiagnostic::Warning {
+                message: format!(
+                    "Skipped {} project skill(s) because repository {} is not listed in trustedProjects",
+                    resolution.skipped_untrusted_project_skills,
+                    options.cwd.display()
+                ),
+                path: Some(options.cwd.display().to_string()),
+            });
+    }
     for path in &options.additional_skill_paths {
         if is_local_path(path)
             && !Path::new(path).exists()
@@ -261,13 +289,16 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
 
     // Agents files (project context).
     if !options.no_context_files {
-        resources.agents_files = load_project_context_files(&options.cwd, &options.agent_dir);
-        match context_search_policy {
-            ContextSearchPolicy::Default => {}
-            ContextSearchPolicy::Claude => {
-                let (rules, search) = context_search::discover(&options.cwd);
-                resources.agents_files.extend(rules);
-                resources.context_search = Some(std::sync::Arc::new(search));
+        resources.agents_files =
+            load_project_context_files_for_trust(&options.cwd, &options.agent_dir, repo_trust);
+        if repo_trust == RepoTrust::Trusted {
+            match context_search_policy {
+                ContextSearchPolicy::Default => {}
+                ContextSearchPolicy::Claude => {
+                    let (rules, search) = context_search::discover(&options.cwd);
+                    resources.agents_files.extend(rules);
+                    resources.context_search = Some(std::sync::Arc::new(search));
+                }
             }
         }
     }
@@ -875,5 +906,101 @@ mod tests {
         )
         .unwrap();
         assert_eq!(goal_file(), Some((user_goal, SkillKind::Python)));
+    }
+
+    #[test]
+    fn repo_trust_gate_blocks_untrusted_project_instructions_and_skills_until_trusted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_dir = tmp.path().join("agent");
+        let untrusted_repo = tmp.path().join("untrusted/repo");
+        let trusted_parent = tmp.path().join("trusted");
+        let trusted_repo = trusted_parent.join("repo");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&untrusted_repo).unwrap();
+        fs::create_dir_all(&trusted_repo).unwrap();
+
+        fs::write(agent_dir.join("AGENTS.md"), "global instructions").unwrap();
+        fs::write(untrusted_repo.join("AGENTS.md"), "untrusted instructions").unwrap();
+        fs::write(trusted_repo.join("AGENTS.md"), "trusted instructions").unwrap();
+
+        let skill_md = |name: &str| format!("name: {name}\ndescription: test {name} skill");
+        write_skill_dir(
+            &agent_dir.join("skills/global-skill"),
+            &skill_md("global-skill"),
+            None,
+        );
+        write_skill_dir(
+            &untrusted_repo.join(".prime/agent/skills/repo-skill"),
+            &skill_md("repo-skill"),
+            None,
+        );
+        write_skill_dir(
+            &trusted_repo.join(".prime/agent/skills/repo-skill"),
+            &skill_md("repo-skill"),
+            None,
+        );
+
+        // Project settings inside the untrusted repo trying to self-trust must be ignored.
+        fs::create_dir_all(untrusted_repo.join(".prime/agent")).unwrap();
+        fs::write(
+            untrusted_repo.join(".prime/agent/settings.json"),
+            serde_json::json!({
+                "requireRepoTrust": false,
+                "trustedProjects": [untrusted_repo.to_string_lossy()]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Default (requireRepoTrust unset): preserves existing behavior and loads repo resources.
+        let default_res = load_resources(ResourceLoaderOptions {
+            bundled_skills_dir: BundledSkillsDir::Disabled,
+            ..ResourceLoaderOptions::new(&untrusted_repo, &agent_dir)
+        })
+        .unwrap();
+        assert!(default_res
+            .agents_files
+            .iter()
+            .any(|f| f.content == "untrusted instructions"));
+        assert!(default_res.skills.iter().any(|s| s.name == "repo-skill"));
+
+        // Opt-in requireRepoTrust: true with only trusted_parent trusted.
+        fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({
+                "requireRepoTrust": true,
+                "trustedProjects": [trusted_parent.to_string_lossy()]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Untrusted repo: global AGENTS.md and user skills load; repo AGENTS.md and repo skills do not.
+        let gated = load_resources(ResourceLoaderOptions {
+            bundled_skills_dir: BundledSkillsDir::Disabled,
+            ..ResourceLoaderOptions::new(&untrusted_repo, &agent_dir)
+        })
+        .unwrap();
+        assert_eq!(gated.agents_files.len(), 1);
+        assert_eq!(gated.agents_files[0].content, "global instructions");
+        assert!(gated.skills.iter().any(|s| s.name == "global-skill"));
+        assert!(!gated.skills.iter().any(|s| s.name == "repo-skill"));
+
+        // Trusted repo (child of trusted_parent): both repo AGENTS.md and repo skills load.
+        let allowed = load_resources(ResourceLoaderOptions {
+            bundled_skills_dir: BundledSkillsDir::Disabled,
+            ..ResourceLoaderOptions::new(&trusted_repo, &agent_dir)
+        })
+        .unwrap();
+        assert!(allowed
+            .agents_files
+            .iter()
+            .any(|f| f.content == "global instructions"));
+        assert!(allowed
+            .agents_files
+            .iter()
+            .any(|f| f.content == "trusted instructions"));
+        assert!(allowed.skills.iter().any(|s| s.name == "global-skill"));
+        assert!(allowed.skills.iter().any(|s| s.name == "repo-skill"));
     }
 }
