@@ -368,6 +368,17 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let keepalive_settings = settings.reopen();
     let turn_meter_settings = settings.reopen();
     let session_started_at = std::time::Instant::now();
+    let progress_reminder = super::progress_reminder::is_root_interactive_session(
+        config.rlm_depth,
+        config.daemonless,
+        config.factory_child,
+        config.refine_child,
+    )
+    .then(|| {
+        std::sync::Arc::new(std::sync::Mutex::new(
+            super::progress_reminder::ProgressReminderState::new(session_started_at),
+        ))
+    });
     let intervention_settings = std::sync::Arc::new(std::sync::Mutex::new(settings.reopen()));
     let service_tier_preference = settings.get_default_service_tier();
     // Captured before `settings` moves into the resource loader: the
@@ -987,10 +998,13 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         // disabled) and still marks the turn's dispatch moment.
         transform_context: Some(super::request_timing::instrument_transform_context(
             std::sync::Arc::clone(&request_timing_wiring),
-            super::turn_meter::wrap_transform_context(
-                std::sync::Arc::new(move || turn_meter_settings.reopen().get_turn_meter()),
-                session_started_at,
-                sol.wrap_transform_context(super::request_timing::pass_through_transform()),
+            super::progress_reminder::wrap_transform_context(
+                progress_reminder.clone(),
+                super::turn_meter::wrap_transform_context(
+                    std::sync::Arc::new(move || turn_meter_settings.reopen().get_turn_meter()),
+                    session_started_at,
+                    sol.wrap_transform_context(super::request_timing::pass_through_transform()),
+                ),
             ),
         )),
         before_tool_call: Some(super::interventions::tool_risk_gate::hook(
@@ -1039,11 +1053,18 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         follow_up_mode: config.follow_up_mode,
         on_run_start: {
             let spin_detector = std::sync::Arc::clone(&spin_detector);
+            let progress_reminder = progress_reminder.clone();
             Some(std::sync::Arc::new(move || {
                 spin_detector
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .reset();
+                if let Some(reminder) = &progress_reminder {
+                    reminder
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .reset(std::time::Instant::now());
+                }
             }))
         },
         ..Default::default()
@@ -1052,15 +1073,23 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let agent = Arc::new(agent);
     {
         let spin_detector = std::sync::Arc::clone(&spin_detector);
+        let progress_reminder = progress_reminder.clone();
         agent
             .subscribe(move |event, _signal| {
                 let spin_detector = std::sync::Arc::clone(&spin_detector);
+                let progress_reminder = progress_reminder.clone();
                 Box::pin(async move {
                     if crate::tools::busy_wait::should_reset_spin_detector(&event) {
                         spin_detector
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .reset();
+                    }
+                    if let Some(reminder) = &progress_reminder {
+                        reminder
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .observe_event(&event, std::time::Instant::now());
                     }
                     Ok(())
                 })

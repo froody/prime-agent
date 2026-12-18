@@ -35,6 +35,7 @@ pub mod late_sent_messages;
 pub mod messages;
 pub mod model_resolution_notice;
 pub mod model_usage;
+pub mod progress_reminder;
 pub mod provider_adapter;
 pub mod provider_failover;
 pub mod provider_park;
