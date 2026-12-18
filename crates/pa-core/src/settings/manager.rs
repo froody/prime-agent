@@ -480,6 +480,29 @@ impl SettingsManager {
         self.save_global(&["agentTraces.enabled"])
     }
 
+    /// Whether local lossless SHA-256 wire tracing (`blobs.jsonl` + `requests.jsonl`)
+    /// is opted in via settings (`agentTraces.wireTrace`).
+    #[must_use]
+    pub fn get_wire_trace_enabled(&self) -> bool {
+        self.merged
+            .agent_traces
+            .as_ref()
+            .and_then(|traces| traces.wire_trace)
+            .unwrap_or(false)
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error when the global settings file cannot be written.
+    pub fn set_wire_trace_enabled(&mut self, enabled: bool) -> Result<()> {
+        let traces = self
+            .global
+            .agent_traces
+            .get_or_insert_with(Default::default);
+        traces.wire_trace = Some(enabled);
+        self.save_global(&["agentTraces.wireTrace"])
+    }
+
     pub fn set_packages(&mut self, packages: Vec<serde_json::Value>) {
         self.global.packages = Some(packages.clone());
         self.persist_scope_field(

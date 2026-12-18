@@ -398,6 +398,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // Request timing: the settings half of the flag is read once here
     // (`settings` moves into the loader); the `PI_REQUEST_TIMING` half stays live.
     let request_timing_settings = settings.get_request_timing();
+    let wire_trace_settings = settings.get_wire_trace_enabled();
     // Captured before `settings` moves into the resource loader: the
     // factory host bridge's preflight facts (the daemon `allowedModels`
     // pin), like the request-timing snapshot above.
@@ -976,9 +977,16 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         .into_iter()
         .map(|tool| super::tool_bridge::wrap_tool_with_keepalive(tool, tool_keepalive.clone()))
         .collect();
+    let wire_trace_stream_fn = crate::agent_traces::wire_trace::wrap_stream_fn(
+        std::sync::Arc::new(move || {
+            crate::agent_traces::wire_trace::is_wire_trace_enabled(wire_trace_settings)
+        }),
+        crate::agent_traces::wire_trace::wire_trace_dir(&config.agent_dir, &session_id),
+        super::cache_retention::wrap_stream_fn(cache_retention_settings, stream_fn),
+    );
     let timing_stream_fn = super::request_timing::instrument_stream_fn(
         std::sync::Arc::clone(&request_timing_wiring),
-        super::cache_retention::wrap_stream_fn(cache_retention_settings, stream_fn),
+        wire_trace_stream_fn,
     );
     // The side question's agent converts with the loop default, not the
     // session's `convert_to_llm`, so the image gate rides its stream fn.

@@ -32,6 +32,12 @@ mod upload;
 use upload::perform_agent_trace_upload;
 pub use upload::{upload_trace_file, TraceUploadOptions};
 
+pub mod wire_trace;
+pub use wire_trace::{
+    is_wire_trace_enabled, wire_trace_dir, RecordedRequest, WireTrace, WireTraceReader,
+    WIRE_TRACE_ENV,
+};
+
 pub const MAX_TRACE_BYTES: u64 = 20 * 1024 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 15_000;
 const TRACE_UPLOAD_RETRY_BASE_DELAY_MS: u64 = 500;

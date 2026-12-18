@@ -291,6 +291,8 @@ pub struct WarningSettings {
 #[serde(rename_all = "camelCase")]
 pub struct AgentTracesSettings {
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_trace: Option<bool>,
 }
 
 /// `factory` (the agent factory's opt-in gate): `factory.enabled` is
