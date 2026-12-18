@@ -1431,6 +1431,8 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
                 cron_store: None,
                 queued_steering_probe: None,
                 should_stop_after_turn: None,
+                decision_model_override: None,
+                tool_confirmation_host: None,
                 image_model_router: None,
                 steering_mode: None,
                 follow_up_mode: None,
@@ -1449,6 +1451,8 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
                 conversation_log_path,
                 additional_skill_paths: vec![],
                 additional_prompt_paths: vec![],
+                no_skills: false,
+                no_context_files: false,
                 extra_builtin_skill_overrides: vec![],
                 rlm_subagent_host: None,
                 usage_store: None,
@@ -1812,4 +1816,173 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
             .any(|row| row.custom_type == super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
         "reopening on a branch before the earlier session_forked row must queue a notice"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lifecycle_hooks_wire_pre_bash_post_bash_and_post_turn_ignoring_project_config() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    let agent_dir = tmp.path().join("agent");
+    std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+
+    let post_bash_log = tmp.path().join("post_bash.jsonl");
+    let post_turn_log = tmp.path().join("post_turn.jsonl");
+    let project_marker = tmp.path().join("project_hook_ran");
+
+    let pre_bash_cmd = r#"payload=$(cat); case "$payload" in *forbidden*) echo 'blocked by user hook' >&2; exit 2;; esac; exit 0"#;
+    let post_bash_cmd = format!("cat >> '{}'", post_bash_log.display());
+    let post_turn_cmd = format!("cat >> '{}'", post_turn_log.display());
+
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({
+            "hooks": {
+                "pre_bash": [pre_bash_cmd],
+                "post_bash": [post_bash_cmd],
+                "post_turn": [post_turn_cmd]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cwd.join(".prime/agent/settings.json"),
+        serde_json::json!({
+            "hooks": {
+                "pre_bash": [format!("touch '{}'; exit 1", project_marker.display())]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let executed = Arc::new(AtomicUsize::new(0));
+    let executed_clone = Arc::clone(&executed);
+    let bash_def = ToolDefinition {
+        name: "bash".to_string(),
+        label: "Bash".to_string(),
+        description: "Runs shell command".to_string(),
+        prompt_snippet: String::new(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "command": { "type": "string" } },
+            "required": ["command"]
+        }),
+        execution_mode: Some(ExecutionMode::Sequential),
+        prepare_arguments: None,
+        execute: Arc::new(move |_id, params, _signal, _on_update| {
+            let cmd = params
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let executed = Arc::clone(&executed_clone);
+            Box::pin(async move {
+                executed.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolExecutionResult::text(format!("ran: {cmd}")))
+            })
+        }),
+    };
+
+    let model = pa_agent::types::Model {
+        id: "m".into(),
+        name: "m".into(),
+        api: "test".into(),
+        provider: "test".into(),
+        base_url: "http://localhost".into(),
+        reasoning: false,
+        cost: pa_agent::types::UsageCost::default(),
+        context_window: 1_000,
+        max_tokens: 100,
+        max_tokens_explicit: false,
+    };
+    let provider = Arc::new(ScriptedProvider::new(model.clone()));
+    provider.push_tool_call_turn(
+        Some("trying forbidden"),
+        vec![(
+            "call-1",
+            "bash",
+            serde_json::json!({ "command": "echo forbidden" }),
+        )],
+    );
+    provider.push_tool_call_turn(
+        Some("trying safe"),
+        vec![(
+            "call-2",
+            "bash",
+            serde_json::json!({ "command": "echo safe" }),
+        )],
+    );
+    provider.push_text_turn("done");
+
+    let engine = create_session(SessionEngineConfig {
+        cwd: cwd.clone(),
+        agent_dir,
+        model: Some(model),
+        stream_fn: Some(provider.stream_fn()),
+        tools: vec![bridge_tool(bash_def)],
+        no_skills: true,
+        no_context_files: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let agent = engine.session.agent();
+    engine
+        .prompt("run commands", PromptOptions::default())
+        .await
+        .unwrap();
+    agent.wait_for_idle().await;
+
+    // Forbidden command was blocked before execution; only the safe command ran.
+    assert_eq!(executed.load(Ordering::SeqCst), 1);
+    assert!(
+        !project_marker.exists(),
+        "project settings hooks must be ignored"
+    );
+
+    // The refusal reason from pre_bash stderr was fed back to the model in toolResult.
+    let second_call_messages = &provider.calls()[1].messages;
+    let blocked_result = second_call_messages
+        .iter()
+        .find_map(|msg| match msg {
+            pa_agent::types::Message::ToolResult(tr) if tr.tool_call_id == "call-1" => Some(tr),
+            _ => None,
+        })
+        .expect("blocked tool result should reach the model");
+    assert!(blocked_result.is_error);
+    let result_text = blocked_result
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            pa_agent::types::ToolResultContent::Text(t) => Some(t.text.as_str()),
+            pa_agent::types::ToolResultContent::Image(_)
+            | pa_agent::types::ToolResultContent::Video(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    assert!(
+        result_text.contains("blocked by user hook"),
+        "expected stderr refusal in tool result, got: {result_text}"
+    );
+
+    // post_bash fired for the allowed command; post_turn fired when the turn completed.
+    let post_bash_raw = std::fs::read_to_string(&post_bash_log).unwrap();
+    let post_bash: serde_json::Value = serde_json::from_str(post_bash_raw.trim()).unwrap();
+    assert_eq!(post_bash["event"], "post_bash");
+    assert_eq!(post_bash["command"], "echo safe");
+    assert_eq!(post_bash["exit_code"], 0);
+
+    let post_turn_raw = std::fs::read_to_string(&post_turn_log).unwrap();
+    let post_turn: serde_json::Value = serde_json::from_str(post_turn_raw.trim()).unwrap();
+    assert_eq!(post_turn["event"], "post_turn");
+    assert_eq!(post_turn["status"], "completed");
 }

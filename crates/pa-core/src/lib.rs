@@ -49,6 +49,7 @@ pub mod chisle;
 pub mod cron;
 pub mod export_html;
 pub mod goals;
+pub mod hooks;
 pub mod kernel;
 pub mod mcp;
 pub mod models;

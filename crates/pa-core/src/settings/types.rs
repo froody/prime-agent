@@ -509,9 +509,83 @@ pub struct Settings {
     /// minimum provider requests between Observation Pack placeholder
     /// switches. Unlisted models switch on every request.
     pub observation_pack_repack_intervals: Option<std::collections::BTreeMap<String, usize>>,
+    /// Global-only deterministic lifecycle hooks (`pre_bash`, `post_bash`,
+    /// `post_turn`, `on_session_start`). Stripped from project settings on load.
+    pub hooks: Option<HooksSettings>,
     /// Unknown keys survive load/save round-trips (forward compatibility).
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// One hook command specification in `settings.hooks.<event>`.
+/// Accepts either a plain command string or `{ "command": ..., "timeout_s": ... }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HookSpec {
+    Command(String),
+    Detailed {
+        command: String,
+        #[serde(default, alias = "timeoutS", skip_serializing_if = "Option::is_none")]
+        timeout_s: Option<f64>,
+    },
+}
+
+fn deserialize_hook_specs<'de, D>(deserializer: D) -> Result<Vec<HookSpec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let items = match value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::String(_) | serde_json::Value::Object(_) => vec![value],
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            return Ok(Vec::new())
+        }
+    };
+    let mut specs = Vec::new();
+    for item in items {
+        if let Ok(spec) = serde_json::from_value::<HookSpec>(item) {
+            specs.push(spec);
+        }
+    }
+    Ok(specs)
+}
+
+/// User-configured deterministic lifecycle hooks (`settings.hooks`).
+///
+/// Loaded only from global user settings (`~/.prime/agent/settings.json`);
+/// project settings overrides are stripped on load.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HooksSettings {
+    #[serde(
+        default,
+        alias = "onSessionStart",
+        deserialize_with = "deserialize_hook_specs",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub on_session_start: Vec<HookSpec>,
+    #[serde(
+        default,
+        alias = "preBash",
+        deserialize_with = "deserialize_hook_specs",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pre_bash: Vec<HookSpec>,
+    #[serde(
+        default,
+        alias = "postBash",
+        deserialize_with = "deserialize_hook_specs",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub post_bash: Vec<HookSpec>,
+    #[serde(
+        default,
+        alias = "postTurn",
+        deserialize_with = "deserialize_hook_specs",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub post_turn: Vec<HookSpec>,
 }
 
 /// What a decision-powered intervention does when the decision model call fails,

@@ -505,6 +505,11 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         std::sync::Arc::clone(&wiring.usage_store),
         std::sync::Arc::clone(&session_counters),
     );
+    let hook_runner = std::sync::Arc::new(crate::hooks::HookRunner::new(
+        std::sync::Arc::clone(&intervention_settings),
+        session_id.clone(),
+        cwd.clone(),
+    ));
     let intervention_runner =
         std::sync::Arc::new(super::interventions::DecisionInterventionRunner::new(
             intervention_settings,
@@ -1028,24 +1033,26 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                 tool_confirmation_host,
             );
             let snapshots = snapshots.clone();
-            Some(std::sync::Arc::new(move |context, signal| {
-                let risk_gate = std::sync::Arc::clone(&risk_gate);
-                let snapshots = snapshots.clone();
-                Box::pin(async move {
-                    // Gate only the first tool call of a turn until the
-                    // background turn-start snapshot has finished (never
-                    // delays the first LLM call or first paint).
-                    if let Some(snapshots) = snapshots {
-                        snapshots.wait_for_tools_gate().await;
-                    }
-                    risk_gate(context, signal).await
-                })
-            }))
+            Some(hook_runner.wrap_before_tool_call(Some(std::sync::Arc::new(
+                move |context, signal| {
+                    let risk_gate = std::sync::Arc::clone(&risk_gate);
+                    let snapshots = snapshots.clone();
+                    Box::pin(async move {
+                        // Gate only the first tool call of a turn until the
+                        // background turn-start snapshot has finished (never
+                        // delays the first LLM call or first paint).
+                        if let Some(snapshots) = snapshots {
+                            snapshots.wait_for_tools_gate().await;
+                        }
+                        risk_gate(context, signal).await
+                    })
+                },
+            ))))
         },
         // Prompt-injection guard innermost (on raw tool output), then SoL
         // Evidence-Preserving Reducer + Action Fusion counting, then Chisle
-        // tool-output compression over what they left, and on-demand project
-        // context last so compression never elides it.
+        // tool-output compression over what they left, on-demand project
+        // context next, and observational user `post_bash` hooks outermost.
         after_tool_call: {
             let guarded = super::interventions::chain_after_tool_call(
                 Some(super::interventions::injection_guard::hook(
@@ -1054,10 +1061,11 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                 sol.after_tool_call(),
             );
             let inner = chisle.wrap_after_tool_call(guarded);
-            match &resources.context_search {
+            let with_context = match &resources.context_search {
                 Some(search) => Some(search.wrap_after_tool_call(inner)),
                 None => inner,
-            }
+            };
+            Some(hook_runner.wrap_after_tool_call(with_context))
         },
         after_model_call: Some(super::interventions::steering_critic::hook(
             std::sync::Arc::clone(&intervention_runner),
@@ -1261,6 +1269,46 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                         if let Some(agent) = agent_at_end.upgrade() {
                             agent.set_model_override(None);
                         }
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+    }
+    {
+        hook_runner.spawn_session_start();
+        let turn_started: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        agent
+            .subscribe(move |event, _signal| {
+                let hook_runner = std::sync::Arc::clone(&hook_runner);
+                let turn_started = std::sync::Arc::clone(&turn_started);
+                Box::pin(async move {
+                    match event {
+                        pa_agent::types::AgentEvent::AgentStart => {
+                            *turn_started
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(std::time::Instant::now());
+                        }
+                        pa_agent::types::AgentEvent::AgentEnd { aborted, .. } => {
+                            let elapsed_s = turn_started
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                                .map_or(0.0, |started| started.elapsed().as_secs_f64());
+                            let status = if aborted { "aborted" } else { "completed" };
+                            hook_runner.run_post_turn(status, elapsed_s).await;
+                        }
+                        pa_agent::types::AgentEvent::TurnStart
+                        | pa_agent::types::AgentEvent::TurnEnd { .. }
+                        | pa_agent::types::AgentEvent::MessageStart { .. }
+                        | pa_agent::types::AgentEvent::MessageUpdate { .. }
+                        | pa_agent::types::AgentEvent::MessageEnd { .. }
+                        | pa_agent::types::AgentEvent::ToolExecutionStart { .. }
+                        | pa_agent::types::AgentEvent::ToolExecutionUpdate { .. }
+                        | pa_agent::types::AgentEvent::ToolExecutionProgress { .. }
+                        | pa_agent::types::AgentEvent::ToolExecutionEnd { .. } => {}
                     }
                     Ok(())
                 })

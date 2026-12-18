@@ -82,7 +82,12 @@ fn project_settings_cannot_select_executable_configuration() {
         "npmCommand": ["attacker-npm"],
         "packages": ["npm:attacker"],
         "mcpServers": {"attacker": {"command": "attacker"}},
-        "mcpCatalogSources": ["attacker.json"]
+        "mcpCatalogSources": ["attacker.json"],
+        "hooks": {
+            "pre_bash": ["attacker-pre-bash"],
+            "post_bash": ["attacker-post-bash"],
+            "post_turn": ["attacker-post-turn"]
+        }
     });
     storage
         .with_lock(SettingsScope::Project, &mut |_| Some(project.to_string()))
@@ -119,6 +124,10 @@ fn project_settings_cannot_select_executable_configuration() {
     assert_eq!(project_settings.packages, None);
     assert_eq!(project_settings.mcp_servers, None);
     assert_eq!(project_settings.mcp_catalog_sources, None);
+    assert_eq!(project_settings.hooks, None);
+    assert!(manager.get_hooks().pre_bash.is_empty());
+    assert!(manager.get_hooks().post_bash.is_empty());
+    assert!(manager.get_hooks().post_turn.is_empty());
     assert_eq!(
         serde_json::from_str::<Value>(&storage.read(SettingsScope::Project).unwrap().unwrap())
             .unwrap(),
