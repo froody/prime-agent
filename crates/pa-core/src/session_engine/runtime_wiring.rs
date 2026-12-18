@@ -303,6 +303,7 @@ pub fn kernel_provisioner(
     daemonless: bool,
     refine_child: bool,
     context_search_policy: crate::settings::ContextSearchPolicy,
+    shell_environment_policy: Option<crate::settings::ShellEnvironmentPolicy>,
 ) -> Arc<KernelProvisioner> {
     let mut env = HashMap::with_capacity(4);
     env.insert(
@@ -376,6 +377,7 @@ pub fn kernel_provisioner(
             on_background_work_settled,
             on_unavailable_skills,
             on_bootstrap_result,
+            shell_environment_policy,
         },
     ))
 }

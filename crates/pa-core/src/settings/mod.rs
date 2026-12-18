@@ -19,6 +19,7 @@ pub use types::{
     AgentInboxMode, AutoRefineSettings, AutonomousSettings, CompactionSettings,
     ContextSearchPolicy, GoalSettings, HookSpec, HooksSettings, InjectionGuardSettings,
     InterventionErrorPolicy, InterventionsSettings, ModelRouteCandidate, ModelRouterSettings,
-    QueueModeSetting, Settings, SteeringCriticSettings, ThinkingLevelSetting, ToolRiskGateSettings,
-    TransportSetting, UpdateChannel, WebSearchProvider,
+    QueueModeSetting, Settings, ShellEnvironmentInherit, ShellEnvironmentPolicy,
+    SteeringCriticSettings, ThinkingLevelSetting, ToolRiskGateSettings, TransportSetting,
+    UpdateChannel, WebSearchProvider,
 };

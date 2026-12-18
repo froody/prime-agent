@@ -45,6 +45,7 @@ fn manager(python: std::path::PathBuf) -> ReplKernelManager {
         stderr_log_path: None,
         on_background_work_settled: None,
         pending_detached_completions: None,
+        shell_environment_policy: None,
     })
 }
 

@@ -74,6 +74,8 @@ const KNOWN_FIELDS: &[&str] = &[
     "pythonCellTimeoutMs",
     "observationPackRepackIntervals",
     "hooks",
+    "shellEnvironmentPolicy",
+    "shell_environment_policy",
 ];
 
 /// Extract each known field independently; ignore fields whose JSON type does not match the Rust

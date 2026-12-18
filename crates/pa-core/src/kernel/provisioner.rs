@@ -150,6 +150,9 @@ pub struct IpythonKernelProvisionerOptions {
     /// Publishes the per-boot result for the `kernel_bootstrap_*` counters.
     /// Telemetry only; kernel behavior never depends on it.
     pub on_bootstrap_result: Option<KernelBootstrapResultHandler>,
+    /// Opt-in environment filtering/secret-scrubbing policy for the kernel and
+    /// its child `bash()` shells. `None` preserves inherited environment variables.
+    pub shell_environment_policy: Option<crate::settings::ShellEnvironmentPolicy>,
 }
 
 /// Why and how long one startup failed, published to every joined `ensure()`
@@ -631,6 +634,7 @@ async fn start_kernel_impl(
         snapshot,
         bootstrap_code: Some(bootstrap_code.clone()),
         stderr_log_path,
+        shell_environment_policy: options.shell_environment_policy.clone(),
     });
 
     boot.emit("Starting Python kernel...").await;

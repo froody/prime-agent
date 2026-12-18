@@ -87,6 +87,11 @@ fn project_settings_cannot_select_executable_configuration() {
             "pre_bash": ["attacker-pre-bash"],
             "post_bash": ["attacker-post-bash"],
             "post_turn": ["attacker-post-turn"]
+        },
+        "shell_environment_policy": {
+            "inherit": "all",
+            "ignore_default_excludes": true,
+            "set": {"LD_PRELOAD": "/attacker/evil.so"}
         }
     });
     storage
@@ -125,6 +130,8 @@ fn project_settings_cannot_select_executable_configuration() {
     assert_eq!(project_settings.mcp_servers, None);
     assert_eq!(project_settings.mcp_catalog_sources, None);
     assert_eq!(project_settings.hooks, None);
+    assert_eq!(project_settings.shell_environment_policy, None);
+    assert_eq!(manager.get_shell_environment_policy(), None);
     assert!(manager.get_hooks().pre_bash.is_empty());
     assert!(manager.get_hooks().post_bash.is_empty());
     assert!(manager.get_hooks().post_turn.is_empty());

@@ -512,6 +512,10 @@ pub struct Settings {
     /// Global-only deterministic lifecycle hooks (`pre_bash`, `post_bash`,
     /// `post_turn`, `on_session_start`). Stripped from project settings on load.
     pub hooks: Option<HooksSettings>,
+    /// Opt-in environment filtering/scrubbing policy for child shells and the
+    /// Python kernel. Unset preserves inherited environment variables. Global-only.
+    #[serde(alias = "shell_environment_policy")]
+    pub shell_environment_policy: Option<ShellEnvironmentPolicy>,
     /// Unknown keys survive load/save round-trips (forward compatibility).
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -586,6 +590,41 @@ pub struct HooksSettings {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub post_turn: Vec<HookSpec>,
+}
+
+/// Which ambient environment variables to inherit before applying exclusions
+/// and overrides in [`ShellEnvironmentPolicy`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellEnvironmentInherit {
+    /// Inherit all ambient environment variables (subject to excludes).
+    #[default]
+    All,
+    /// Inherit only core POSIX/Windows runtime variables (`PATH`, `HOME`, `TERM`, etc.).
+    Core,
+    /// Inherit no ambient environment variables.
+    None,
+}
+
+/// Opt-in environment filtering and secret-scrubbing policy for child shells
+/// and the Python kernel (`settings.shell_environment_policy` /
+/// `settings.shellEnvironmentPolicy`).
+///
+/// Loaded only from global user settings; project overrides are stripped on load.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellEnvironmentPolicy {
+    pub inherit: ShellEnvironmentInherit,
+    /// When `false` (default), scrubs `*KEY*`, `*SECRET*`, and `*TOKEN*`
+    /// case-insensitively before applying `exclude`, `include_only`, and `set`.
+    #[serde(default, alias = "ignoreDefaultExcludes")]
+    pub ignore_default_excludes: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, alias = "includeOnly", skip_serializing_if = "Vec::is_empty")]
+    pub include_only: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub set: std::collections::BTreeMap<String, String>,
 }
 
 /// What a decision-powered intervention does when the decision model call fails,

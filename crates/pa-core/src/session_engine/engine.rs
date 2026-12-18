@@ -311,6 +311,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         .shell_command_prefix
         .clone()
         .filter(|prefix| !prefix.is_empty());
+    let shell_environment_policy = settings.get_shell_environment_policy();
     let traces = session_manager
         .is_persisted()
         .then(|| {
@@ -732,6 +733,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         config.daemonless,
         config.refine_child,
         context_search_policy,
+        shell_environment_policy,
     );
     let spin_detector: crate::tools::busy_wait::BusyWaitSpinDetectorHandle = std::sync::Arc::new(
         std::sync::Mutex::new(crate::tools::busy_wait::BusyWaitSpinDetector::new()),

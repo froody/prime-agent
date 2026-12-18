@@ -499,6 +499,9 @@ pub struct KernelManagerOptions {
     pub bootstrap_code: Option<String>,
     /// File receiving the kernel process's stderr, rotated once at each spawn.
     pub stderr_log_path: Option<std::path::PathBuf>,
+    /// Opt-in environment filtering/secret-scrubbing policy applied to the
+    /// inherited process environment before spawning the kernel and child shells.
+    pub shell_environment_policy: Option<crate::settings::ShellEnvironmentPolicy>,
 }
 
 /// Shutdown options: whether to flush a final namespace snapshot and drain

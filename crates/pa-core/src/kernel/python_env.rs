@@ -256,6 +256,136 @@ pub(crate) fn sanitize_uv_path(env: &mut HashMap<OsString, OsString>, project: O
     }
 }
 
+/// Core runtime environment variables retained by `inherit: "core"`.
+const CORE_SHELL_ENV_VARS: &[&str] = &[
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "TMPDIR",
+    "USER",
+    "TZ",
+    #[cfg(windows)]
+    "SYSTEMROOT",
+    #[cfg(windows)]
+    "COMSPEC",
+    #[cfg(windows)]
+    "WINDIR",
+    #[cfg(windows)]
+    "PATHEXT",
+    #[cfg(windows)]
+    "TEMP",
+    #[cfg(windows)]
+    "TMP",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "APPDATA",
+    #[cfg(windows)]
+    "LOCALAPPDATA",
+];
+
+/// Default secret-scrubbing patterns applied unless `ignore_default_excludes` is `true`.
+const DEFAULT_SHELL_ENV_EXCLUDES: &[&str] = &["*KEY*", "*SECRET*", "*TOKEN*"];
+
+fn glob_match_case_insensitive(pattern: &str, candidate: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+    let value: Vec<char> = candidate.chars().flat_map(char::to_lowercase).collect();
+    let (mut pat_idx, mut val_idx) = (0usize, 0usize);
+    let mut wildcard_pat: Option<usize> = None;
+    let mut backtrack_val: usize = 0;
+
+    while val_idx < value.len() {
+        if pat_idx < pat.len() && (pat[pat_idx] == '?' || pat[pat_idx] == value[val_idx]) {
+            pat_idx += 1;
+            val_idx += 1;
+        } else if pat_idx < pat.len() && pat[pat_idx] == '*' {
+            wildcard_pat = Some(pat_idx);
+            pat_idx += 1;
+            backtrack_val = val_idx;
+        } else if let Some(saved_pat) = wildcard_pat {
+            pat_idx = saved_pat + 1;
+            backtrack_val += 1;
+            val_idx = backtrack_val;
+        } else {
+            return false;
+        }
+    }
+    while pat_idx < pat.len() && pat[pat_idx] == '*' {
+        pat_idx += 1;
+    }
+    pat_idx == pat.len()
+}
+
+fn is_core_shell_env_var(name: &str) -> bool {
+    CORE_SHELL_ENV_VARS.iter().any(|candidate| {
+        #[cfg(windows)]
+        {
+            name.eq_ignore_ascii_case(candidate)
+        }
+        #[cfg(not(windows))]
+        {
+            name == *candidate
+        }
+    })
+}
+
+/// Apply an opt-in [`crate::settings::ShellEnvironmentPolicy`] in place:
+/// 1. `inherit` (`all`, `core`, or `none`) selects the starting set.
+/// 2. Default secret patterns (`*KEY*`, `*SECRET*`, `*TOKEN*`, unless
+///    `ignore_default_excludes` is `true`) and `exclude` patterns are removed
+///    case-insensitively.
+/// 3. Non-empty `include_only` keeps only variables matching at least one pattern.
+/// 4. `set` inserts explicit overrides unconditionally.
+pub fn apply_shell_environment_policy(
+    env: &mut HashMap<OsString, OsString>,
+    policy: &crate::settings::ShellEnvironmentPolicy,
+) {
+    match policy.inherit {
+        crate::settings::ShellEnvironmentInherit::All => {}
+        crate::settings::ShellEnvironmentInherit::Core => {
+            env.retain(|key, _| is_core_shell_env_var(&key.to_string_lossy()));
+        }
+        crate::settings::ShellEnvironmentInherit::None => {
+            env.clear();
+        }
+    }
+
+    let mut excludes: Vec<&str> = Vec::new();
+    if !policy.ignore_default_excludes {
+        excludes.extend_from_slice(DEFAULT_SHELL_ENV_EXCLUDES);
+    }
+    excludes.extend(policy.exclude.iter().map(String::as_str));
+    if !excludes.is_empty() {
+        env.retain(|key, _| {
+            let name = key.to_string_lossy();
+            !excludes
+                .iter()
+                .any(|pattern| glob_match_case_insensitive(pattern, &name))
+        });
+    }
+
+    if !policy.include_only.is_empty() {
+        env.retain(|key, _| {
+            let name = key.to_string_lossy();
+            policy
+                .include_only
+                .iter()
+                .any(|pattern| glob_match_case_insensitive(pattern, &name))
+        });
+    }
+
+    for (key, value) in &policy.set {
+        #[cfg(windows)]
+        env.retain(|existing, _| !existing.to_string_lossy().eq_ignore_ascii_case(key));
+        env.insert(OsString::from(key), OsString::from(value));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +763,102 @@ mod tests {
             Path::new("uv"),
             Some(filesystem_root)
         ));
+    }
+
+    #[test]
+    fn shell_environment_policy_default_excludes_scrub_secrets_case_insensitively() {
+        use crate::settings::{ShellEnvironmentInherit, ShellEnvironmentPolicy};
+
+        let mut env = HashMap::from([
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (OsString::from("HOME"), OsString::from("/home/u")),
+            (OsString::from("OPENAI_API_KEY"), OsString::from("sk-1")),
+            (OsString::from("aws_secret_access_key"), OsString::from("s")),
+            (OsString::from("Github_Token"), OsString::from("ghp_1")),
+            (OsString::from("CARGO_HOME"), OsString::from("/cargo")),
+        ]);
+        let policy = ShellEnvironmentPolicy {
+            inherit: ShellEnvironmentInherit::All,
+            ignore_default_excludes: false,
+            exclude: vec!["CARGO_*".into()],
+            include_only: Vec::new(),
+            set: std::collections::BTreeMap::from([(
+                "CUSTOM_TOKEN".to_string(),
+                "explicit-set".to_string(),
+            )]),
+        };
+
+        apply_shell_environment_policy(&mut env, &policy);
+        assert_eq!(
+            env,
+            HashMap::from([
+                (OsString::from("PATH"), OsString::from("/usr/bin")),
+                (OsString::from("HOME"), OsString::from("/home/u")),
+                (
+                    OsString::from("CUSTOM_TOKEN"),
+                    OsString::from("explicit-set")
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn shell_environment_policy_inherit_core_and_none_and_include_only() {
+        use crate::settings::{ShellEnvironmentInherit, ShellEnvironmentPolicy};
+
+        let base = HashMap::from([
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (OsString::from("HOME"), OsString::from("/home/u")),
+            (OsString::from("MY_APP_MODE"), OsString::from("prod")),
+            (OsString::from("API_KEY"), OsString::from("secret")),
+        ]);
+
+        let mut core_env = base.clone();
+        apply_shell_environment_policy(
+            &mut core_env,
+            &ShellEnvironmentPolicy {
+                inherit: ShellEnvironmentInherit::Core,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            core_env,
+            HashMap::from([
+                (OsString::from("PATH"), OsString::from("/usr/bin")),
+                (OsString::from("HOME"), OsString::from("/home/u")),
+            ])
+        );
+
+        let mut none_env = base.clone();
+        apply_shell_environment_policy(
+            &mut none_env,
+            &ShellEnvironmentPolicy {
+                inherit: ShellEnvironmentInherit::None,
+                set: std::collections::BTreeMap::from([("ONLY".into(), "1".into())]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            none_env,
+            HashMap::from([(OsString::from("ONLY"), OsString::from("1"))])
+        );
+
+        let mut include_only_env = base;
+        apply_shell_environment_policy(
+            &mut include_only_env,
+            &ShellEnvironmentPolicy {
+                inherit: ShellEnvironmentInherit::All,
+                ignore_default_excludes: true,
+                include_only: vec!["MY_APP_*".into(), "api_key".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            include_only_env,
+            HashMap::from([
+                (OsString::from("MY_APP_MODE"), OsString::from("prod")),
+                (OsString::from("API_KEY"), OsString::from("secret")),
+            ])
+        );
     }
 }

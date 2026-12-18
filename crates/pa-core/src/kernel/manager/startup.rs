@@ -203,7 +203,10 @@ impl Inner {
         }
 
         let cwd = self.options.cwd.clone();
-        let env = kernel_spawn_env(&self.options.env);
+        let env = kernel_spawn_env(
+            &self.options.env,
+            self.options.shell_environment_policy.as_ref(),
+        );
         let mut command = tokio::process::Command::new(&python);
         command
             // `-m` otherwise prepends the project cwd to sys.path, allowing
@@ -599,8 +602,12 @@ impl Inner {
 /// its process groups under.
 fn kernel_spawn_env(
     options_env: &HashMap<String, String>,
+    policy: Option<&crate::settings::ShellEnvironmentPolicy>,
 ) -> HashMap<std::ffi::OsString, std::ffi::OsString> {
     let mut env: HashMap<std::ffi::OsString, std::ffi::OsString> = std::env::vars_os().collect();
+    if let Some(policy) = policy {
+        crate::kernel::python_env::apply_shell_environment_policy(&mut env, policy);
+    }
     for (key, value) in options_env {
         #[cfg(windows)]
         env.retain(|name, _| !name.to_string_lossy().eq_ignore_ascii_case(key));
@@ -659,10 +666,36 @@ mod tests {
             ),
         ]);
 
-        let env = kernel_spawn_env(&options);
+        let env = kernel_spawn_env(&options, None);
         assert!(!env.contains_key(std::ffi::OsStr::new("PYTHONPATH")));
         assert!(!env.contains_key(std::ffi::OsStr::new("PYTHONHOME")));
         assert!(!env.contains_key(std::ffi::OsStr::new("PYTHONUSERBASE")));
+    }
+
+    #[test]
+    fn kernel_spawn_env_applies_shell_environment_policy_and_keeps_runtime_vars() {
+        let options = HashMap::from([(
+            "PRIME_AGENT_BASH_SHELL".to_string(),
+            "/bin/bash".to_string(),
+        )]);
+        let policy = crate::settings::ShellEnvironmentPolicy {
+            inherit: crate::settings::ShellEnvironmentInherit::None,
+            set: std::collections::BTreeMap::from([("SAFE_VAR".into(), "ok".into())]),
+            ..Default::default()
+        };
+        let env = kernel_spawn_env(&options, Some(&policy));
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("SAFE_VAR"))
+                .and_then(|v| v.to_str()),
+            Some("ok")
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("PRIME_AGENT_BASH_SHELL"))
+                .and_then(|v| v.to_str()),
+            Some("/bin/bash")
+        );
+        assert!(env.contains_key(std::ffi::OsStr::new("PRIME_AGENT_KERNEL_OWNER_PID")));
+        assert!(!env.contains_key(std::ffi::OsStr::new("PATH")));
     }
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
@@ -677,7 +710,7 @@ mod tests {
     fn kernel_spawn_env_forces_utf8_mode() {
         let mut options_env = HashMap::new();
         options_env.insert("pythonutf8".to_string(), "0".to_string());
-        let env = kernel_spawn_env(&options_env);
+        let env = kernel_spawn_env(&options_env, None);
         assert_eq!(
             env.get(std::ffi::OsStr::new("PYTHONUTF8"))
                 .and_then(|value| value.to_str()),

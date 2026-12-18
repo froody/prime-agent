@@ -10,8 +10,8 @@ use super::load::from_value_lenient;
 use super::merge::{deep_merge, migrate};
 use super::storage::{SettingsScope, SettingsStorage};
 use super::types::{
-    HooksSettings, InterventionsSettings, QueueModeSetting, Settings, ThinkingLevelSetting,
-    TransportSetting, UpdateChannel, DEFAULT_MAX_GOAL_CONTINUATIONS,
+    HooksSettings, InterventionsSettings, QueueModeSetting, Settings, ShellEnvironmentPolicy,
+    ThinkingLevelSetting, TransportSetting, UpdateChannel, DEFAULT_MAX_GOAL_CONTINUATIONS,
 };
 
 pub const RECENT_MODELS_LIMIT: usize = 20;
@@ -664,6 +664,13 @@ impl SettingsManager {
         self.global.hooks.clone().unwrap_or_default()
     }
 
+    /// Global-only opt-in child shell environment policy.
+    /// Returns `None` when unset so existing environment inheritance is preserved.
+    #[must_use]
+    pub fn get_shell_environment_policy(&self) -> Option<ShellEnvironmentPolicy> {
+        self.global.shell_environment_policy.clone()
+    }
+
     /// The daemon-level model allowlist (settings `allowedModels`), enforced at every
     /// daemon model resolution — a model outside fails loudly, never a fallback.
     /// Rust-only guardrail; `None` is unrestricted; global scope only, so a project
@@ -1241,6 +1248,7 @@ fn load_scope(
         settings.mcp_servers = None;
         settings.mcp_catalog_sources = None;
         settings.hooks = None;
+        settings.shell_environment_policy = None;
     }
     (settings, Some(migrated), None)
 }

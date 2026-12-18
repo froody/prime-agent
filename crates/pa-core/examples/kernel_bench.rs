@@ -88,6 +88,7 @@ fn manager_options(
         )),
         stderr_log_path: None,
         pending_detached_completions: None,
+        shell_environment_policy: None,
     }
 }
 
