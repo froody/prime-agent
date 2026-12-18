@@ -19,8 +19,11 @@ pub struct ProviderRetryPolicy {
     pub max_delay_ms: u64,
 }
 
-/// No backoff ceiling (the TS quick-retry schedule).
+/// No backoff ceiling (for explicit opt-out callers and tests).
 pub const UNBOUNDED_BACKOFF_MS: u64 = u64::MAX;
+
+/// Bounded ceiling on exponential retry backoff for remote endpoints (60s).
+pub const DEFAULT_REMOTE_BACKOFF_CAP_MS: u64 = 60_000;
 
 /// Default policy (also the settings defaults).
 pub const DEFAULT_PROVIDER_RETRY_POLICY: ProviderRetryPolicy = ProviderRetryPolicy {
@@ -28,7 +31,7 @@ pub const DEFAULT_PROVIDER_RETRY_POLICY: ProviderRetryPolicy = ProviderRetryPoli
     max_retries: 3,
     base_delay_ms: 2000,
     max_retry_delay_ms: 60000,
-    max_delay_ms: UNBOUNDED_BACKOFF_MS,
+    max_delay_ms: DEFAULT_REMOTE_BACKOFF_CAP_MS,
 };
 
 /// Resolution of one retry-delay decision.
@@ -117,6 +120,122 @@ pub fn provider_stream_failure_status(message: &AssistantMessage) -> Option<u16>
         .get("status")
         .and_then(Value::as_u64)
         .and_then(|status| u16::try_from(status).ok())
+}
+
+/// The provider base URL stamped onto `provider_stream_failure` details, when known.
+#[must_use]
+pub fn provider_stream_failure_base_url(message: &AssistantMessage) -> Option<&str> {
+    provider_stream_failure_details(message)?
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .filter(|url| !url.trim().is_empty())
+}
+
+fn extract_host(endpoint: &str) -> Option<&str> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = match trimmed.find("://") {
+        Some(idx) => &trimmed[idx + 3..],
+        None => trimmed,
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, rest)| rest);
+    if hostport.is_empty() {
+        return None;
+    }
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return Some(&rest[..end]);
+    }
+    // Bare IPv6 address like `::1` has multiple colons without brackets.
+    if hostport.matches(':').count() > 1 {
+        return Some(hostport);
+    }
+    Some(hostport.split(':').next().unwrap_or(hostport))
+}
+
+/// Whether `endpoint` (a URL or `host[:port]`) targets the local machine
+/// (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, `[::1]`, or `0.0.0.0`).
+#[must_use]
+pub fn is_localhost_url(endpoint: &str) -> bool {
+    let Some(raw_host) = extract_host(endpoint) else {
+        return false;
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host == "::1" || host == "0.0.0.0" {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|addr| addr.is_loopback() || addr.is_unspecified())
+}
+
+/// Whether `text` reports an OS-level connection refusal (nothing listening on the port).
+#[must_use]
+pub fn is_connection_refused_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("econnrefused")
+        || lower.contains("os error 61")
+        || lower.contains("os error 111")
+        || lower.contains("errno 61")
+        || lower.contains("errno 111")
+}
+
+fn text_mentions_localhost_endpoint(text: &str) -> bool {
+    text.split_whitespace().any(|token| {
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | ',' | ';' | '\'' | '"' | '<' | '>' | '{' | '}'
+            )
+        });
+        let trimmed = cleaned.trim_end_matches(['.', ':']);
+        (trimmed.contains("://")
+            || trimmed.contains(':')
+            || trimmed.eq_ignore_ascii_case("localhost"))
+            && is_localhost_url(trimmed)
+    })
+}
+
+/// A connection-refused failure against a localhost endpoint (`localhost`,
+/// `127.x.x.x`, `::1`, `[::1]`, `0.0.0.0`): waiting on retry backoff cannot
+/// start a local server, so callers fast-fail instead of burning backoff.
+#[must_use]
+pub fn is_localhost_connection_refused(message: &AssistantMessage) -> bool {
+    let details = provider_stream_failure_details(message);
+    let raw_detail = details.and_then(|d| d.get("raw")).and_then(Value::as_str);
+    let diag_error = message.diagnostics.as_ref().and_then(|diags| {
+        diags
+            .iter()
+            .find(|d| d.kind == "provider_stream_failure")
+            .and_then(|d| d.error.as_ref())
+            .and_then(Value::as_str)
+    });
+    let refused = message
+        .error_message
+        .as_deref()
+        .is_some_and(is_connection_refused_text)
+        || raw_detail.is_some_and(is_connection_refused_text)
+        || diag_error.is_some_and(is_connection_refused_text);
+    if !refused {
+        return false;
+    }
+    if let Some(base_url) = provider_stream_failure_base_url(message) {
+        return is_localhost_url(base_url);
+    }
+    message
+        .error_message
+        .as_deref()
+        .is_some_and(text_mentions_localhost_endpoint)
+        || raw_detail.is_some_and(text_mentions_localhost_endpoint)
+        || diag_error.is_some_and(text_mentions_localhost_endpoint)
 }
 
 /// The failure-scoped disclosure's gate. Lifecycle failures and abort
@@ -317,6 +436,7 @@ where
         if retries_performed >= max_retries
             || is_agent_lifecycle_failure(&message)
             || is_unsupported_tool_failure(&message)
+            || is_localhost_connection_refused(&message)
         {
             return Ok(message);
         }
@@ -1165,5 +1285,193 @@ mod tests {
         .unwrap();
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(message.stop_reason, StopReason::Error);
+    }
+
+    #[test]
+    fn localhost_url_detection_covers_loopback_and_rejects_remote_hosts() {
+        for local in [
+            "http://localhost:4000/v1",
+            "https://LOCALHOST/api",
+            "http://sub.localhost:8080",
+            "http://127.0.0.1:11434/v1",
+            "http://127.0.1.1:8000",
+            "http://[::1]:8080/v1",
+            "http://0.0.0.0:8000/v1",
+            "http://user:pass@localhost:4000/v1",
+            "localhost:4000",
+            "[::1]:8080",
+            "::1",
+            "127.0.0.1",
+            "0.0.0.0",
+        ] {
+            assert!(is_localhost_url(local), "expected localhost: {local}");
+        }
+
+        for remote in [
+            "",
+            "https://api.openai.com/v1",
+            "https://api.anthropic.com",
+            "http://localhost.example.com:4000",
+            "http://128.0.0.1:8080",
+            "http://1270.0.0.1:8080",
+            "https://[::2]:8080",
+        ] {
+            assert!(!is_localhost_url(remote), "expected remote: {remote}");
+        }
+    }
+
+    #[test]
+    fn localhost_connection_refused_classifier_handles_base_url_and_error_text() {
+        let mut with_local_base = error_message(Some("unknown"), None, None);
+        with_local_base.error_message =
+            Some("Connection error. tcp connect error: Connection refused (os error 61)".into());
+        with_local_base.diagnostics.as_mut().unwrap()[0]
+            .details
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "baseUrl".into(),
+                Value::String("http://127.0.0.1:4000/v1".into()),
+            );
+        assert!(is_localhost_connection_refused(&with_local_base));
+
+        // Remote baseUrl overrides any "localhost" mention in error text.
+        let mut with_remote_base = error_message(Some("unknown"), None, None);
+        with_remote_base.error_message =
+            Some("Connection refused talking to upstream (not localhost)".into());
+        with_remote_base.diagnostics.as_mut().unwrap()[0]
+            .details
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "baseUrl".into(),
+                Value::String("https://api.openai.com/v1".into()),
+            );
+        assert!(!is_localhost_connection_refused(&with_remote_base));
+
+        // Localhost non-refused failures (e.g., 500 or timeout) remain retryable.
+        let mut local_500 = error_message(Some("server_error"), Some(500), None);
+        local_500.error_message = Some("500 Internal Server Error".into());
+        local_500.diagnostics.as_mut().unwrap()[0]
+            .details
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "baseUrl".into(),
+                Value::String("http://localhost:4000".into()),
+            );
+        assert!(!is_localhost_connection_refused(&local_500));
+
+        // Fallback without baseUrl stamped: extracts localhost URL from error text.
+        let mut text_only_local = error_message(Some("unknown"), None, None);
+        text_only_local.error_message = Some(
+            "error sending request for url (http://[::1]:11434/v1): Connection refused".into(),
+        );
+        assert!(is_localhost_connection_refused(&text_only_local));
+    }
+
+    #[tokio::test]
+    async fn localhost_connection_refused_fast_fails_while_remote_retries_with_bounded_backoff() {
+        let local_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let local_waits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let la = std::sync::Arc::clone(&local_attempts);
+        let lw = std::sync::Arc::clone(&local_waits);
+        let local_msg = complete_with_provider_retry(
+            &DEFAULT_PROVIDER_RETRY_POLICY,
+            None,
+            move |_| {
+                let lw = std::sync::Arc::clone(&lw);
+                async move {
+                    lw.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    true
+                }
+            },
+            move || {
+                let la = std::sync::Arc::clone(&la);
+                async move {
+                    la.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut msg = error_message(Some("unknown"), None, None);
+                    msg.error_message =
+                        Some("Connection error. Connection refused (os error 111)".into());
+                    msg.diagnostics.as_mut().unwrap()[0]
+                        .details
+                        .as_mut()
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap()
+                        .insert(
+                            "baseUrl".into(),
+                            Value::String("http://localhost:4000".into()),
+                        );
+                    Ok(msg)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(local_msg.stop_reason, StopReason::Error);
+        assert_eq!(local_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(local_waits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Remote connection refused retries and caps exponential backoff at DEFAULT_REMOTE_BACKOFF_CAP_MS.
+        let remote_policy = ProviderRetryPolicy {
+            max_retries: 8,
+            ..DEFAULT_PROVIDER_RETRY_POLICY
+        };
+        assert_eq!(
+            provider_retry_delay(7, None, &remote_policy),
+            ProviderRetryDelay::Wait {
+                delay_ms: DEFAULT_REMOTE_BACKOFF_CAP_MS
+            }
+        );
+
+        let remote_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let remote_waits = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let ra = std::sync::Arc::clone(&remote_attempts);
+        let rw = std::sync::Arc::clone(&remote_waits);
+        let remote_msg = complete_with_provider_retry(
+            &DEFAULT_PROVIDER_RETRY_POLICY,
+            None,
+            move |dur| {
+                let rw = std::sync::Arc::clone(&rw);
+                async move {
+                    rw.lock().unwrap().push(dur.as_millis() as u64);
+                    true
+                }
+            },
+            move || {
+                let ra = std::sync::Arc::clone(&ra);
+                async move {
+                    let n = ra.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n >= 2 {
+                        return Ok(ok_message());
+                    }
+                    let mut msg = error_message(Some("unknown"), None, None);
+                    msg.error_message = Some("Connection error. Connection refused".into());
+                    msg.diagnostics.as_mut().unwrap()[0]
+                        .details
+                        .as_mut()
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap()
+                        .insert(
+                            "baseUrl".into(),
+                            Value::String("https://api.example.com/v1".into()),
+                        );
+                    Ok(msg)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(remote_msg.stop_reason, StopReason::Stop);
+        assert_eq!(remote_attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(remote_waits.lock().unwrap().len(), 2);
     }
 }

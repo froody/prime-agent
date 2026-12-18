@@ -16,8 +16,9 @@ use super::auto_retry::{
 use super::provider_park::{is_quota_block_failure, ParkDecisionCallback};
 use super::provider_retry::{
     has_provider_stream_failure, is_agent_lifecycle_failure, is_context_overflow_failure,
-    is_permanent_provider_failure_kind, is_unsupported_tool_failure, jittered_delay_ms,
-    provider_retry_delay, provider_stream_failure_kind, provider_stream_failure_retry_after_ms,
+    is_localhost_connection_refused, is_permanent_provider_failure_kind,
+    is_unsupported_tool_failure, jittered_delay_ms, provider_retry_delay,
+    provider_stream_failure_kind, provider_stream_failure_retry_after_ms,
     provider_stream_failure_status, retry_jitter_rand01, ProviderRetryDelay, ProviderRetryPolicy,
 };
 
@@ -191,6 +192,7 @@ where
             // `_isRetryableError`): the recovery owns it.
             || is_context_overflow_failure(&message, context_window)
             || is_unsupported_tool_failure(&message)
+            || is_localhost_connection_refused(&message)
             || is_permanent_provider_failure_kind(
                 failure_kind.as_deref(),
                 if is_auth_failure {

@@ -386,6 +386,7 @@ pub fn stream_once_with_image_downgrade_hook(
     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     // Pump pa-ai events into the loop's event stream, verbatim.
     let (handle, consumer) = pa_agent::stream::event_stream();
+    let failure_base_url = model.base_url.clone();
     let forwarder = tokio::spawn(async move {
         let mut stream = stream;
         while let Some(event) = stream.next_event().await {
@@ -394,7 +395,29 @@ pub fn stream_once_with_image_downgrade_hook(
             }
         }
         let result = stream.result().await;
-        if let Some(converted) = json_round_trip::<_, pa_agent::types::AssistantMessage>(&result) {
+        if let Some(mut converted) =
+            json_round_trip::<_, pa_agent::types::AssistantMessage>(&result)
+        {
+            if converted.stop_reason == pa_agent::types::StopReason::Error
+                && !failure_base_url.is_empty()
+            {
+                if let Some(diagnostics) = converted.diagnostics.as_mut() {
+                    for diagnostic in diagnostics
+                        .iter_mut()
+                        .filter(|d| d.kind == "provider_stream_failure")
+                    {
+                        if let Some(details) = diagnostic
+                            .details
+                            .as_mut()
+                            .and_then(serde_json::Value::as_object_mut)
+                        {
+                            details.entry("baseUrl".to_string()).or_insert_with(|| {
+                                serde_json::Value::String(failure_base_url.clone())
+                            });
+                        }
+                    }
+                }
+            }
             handle.end(Some(converted));
         } else {
             handle.end(None);
