@@ -124,6 +124,56 @@ fn returns_none_outside_a_git_repo() {
 }
 
 #[test]
+fn captures_context_in_nested_subdir_and_worktree() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    let nested = repo.join("a/b/c");
+    let worktree = root.path().join("wt");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    init_repo(&repo);
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+    let sha = commit(&repo, "init");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/wt",
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    assert_eq!(
+        capture_git_context(&nested),
+        Some(pa_types::session::GitContext {
+            repo_url: Some("https://github.com/acme/widgets.git".to_string()),
+            commit: Some(sha.clone()),
+            branch: Some("main".to_string()),
+        })
+    );
+    assert!(worktree.join(".git").is_file());
+    assert_eq!(
+        capture_git_context(&worktree),
+        Some(pa_types::session::GitContext {
+            repo_url: Some("https://github.com/acme/widgets.git".to_string()),
+            commit: Some(sha),
+            branch: Some("feat/wt".to_string()),
+        })
+    );
+}
+
+#[test]
 fn fresh_repo_without_commits_still_reports_branch() {
     let repo = tempfile::tempdir().unwrap();
     init_repo(repo.path());

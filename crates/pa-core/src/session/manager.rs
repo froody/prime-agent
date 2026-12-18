@@ -37,6 +37,7 @@ pub use header::{read_latest_session_name, read_session_header, resolve_fork_ori
 
 mod git;
 pub use git::capture_git_context;
+pub(crate) use git::git_binary;
 
 mod repair;
 use repair::serialize_entry;
