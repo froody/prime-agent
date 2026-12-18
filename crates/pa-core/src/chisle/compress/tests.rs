@@ -190,16 +190,17 @@ fn transform_scrubs_medium_output_and_skips_trivial_wins() {
 }
 
 #[test]
-fn transform_elides_oversized_output_with_spill_path() {
-    let text = big_output(500);
-    let out = transform(&text, Limits::DEFAULT, true, |scrubbed| {
-        assert_eq!(scrubbed, text);
+fn transform_elides_oversized_output_and_spills_raw_original() {
+    let raw = format!("\x1b[32m{}\x1b[0m  ", big_output(500));
+    let out = transform(&raw, Limits::DEFAULT, true, |spilled| {
+        assert_eq!(spilled, raw);
         Some(PathBuf::from("/s/out.txt"))
     })
     .expect("elides");
     assert!(out.contains(
         "... [chisle: elided 400 lines, kept first 60, last 40. Full output: /s/out.txt (grep it, do not re-run)] ..."
     ));
+    assert!(!out.contains("\x1b["));
 }
 
 #[test]

@@ -143,3 +143,41 @@ fn a_repeat_dedups_only_while_the_first_copy_is_in_context() {
     let marker = chisle.duplicate("bash", "call-3", 0, &output, &[tool_result("call-2")]);
     assert_eq!(marker, Some(duplicate_marker("bash", &output, None)));
 }
+
+#[cfg(unix)]
+#[test]
+fn spill_accepts_symlinked_artifact_root_but_rejects_symlinks_inside_spill_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let real_artifacts = root.path().join("real-artifacts");
+    std::fs::create_dir_all(&real_artifacts).unwrap();
+    let linked_artifacts = root.path().join("linked-artifacts");
+    std::os::unix::fs::symlink(&real_artifacts, &linked_artifacts).unwrap();
+
+    // Symlinked artifact root is accepted, and repeated same-hash spill reuses the file.
+    let chisle = session(Some(&linked_artifacts));
+    let first = chisle.spill("bash", "raw output").expect("writes through symlinked root");
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "raw output");
+    let second = chisle.spill("bash", "raw output").expect("reuses regular spill file");
+    assert_eq!(first, second);
+
+    // Planted symlink at target spill path is refused and never overwritten.
+    let victim = root.path().join("victim.txt");
+    std::fs::write(&victim, "keep").unwrap();
+    let hash = crate::sol::sha256_hex(b"attacker payload");
+    let planted = linked_artifacts
+        .join(SPILL_DIR)
+        .join(format!("bash-{}.txt", &hash[..12]));
+    std::os::unix::fs::symlink(&victim, &planted).unwrap();
+    assert_eq!(chisle.spill("bash", "attacker payload"), None);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+
+    // Symlinked chisle-spill directory itself is refused.
+    let bad_artifacts = root.path().join("bad-artifacts");
+    std::fs::create_dir_all(&bad_artifacts).unwrap();
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, bad_artifacts.join(SPILL_DIR)).unwrap();
+    let bad_chisle = session(Some(&bad_artifacts));
+    assert_eq!(bad_chisle.spill("bash", "blocked"), None);
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}

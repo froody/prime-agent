@@ -9,6 +9,7 @@
 //! rules away gets them re-sent on the next turn.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -253,14 +254,22 @@ impl ChisleSession {
         None
     }
 
-    /// Write the recovery copy; keeps the newest `SPILL_KEEP` files.
+    /// Write the recovery copy atomically, refusing symlinks beneath the
+    /// artifact root; keeps the newest `SPILL_KEEP` regular `.txt` files.
     fn spill(&self, tool_name: &str, text: &str) -> Option<PathBuf> {
+        static SPILL_NONCE: AtomicUsize = AtomicUsize::new(0);
         if !self.config.compress.spill {
             return None;
         }
         let dir = self.spill_dir.as_ref()?;
-        let write = || -> std::io::Result<PathBuf> {
+        let write = || -> std::io::Result<Option<PathBuf>> {
             std::fs::create_dir_all(dir)?;
+            // `artifact_dir` (parent) may itself be a symlink (e.g. stowed dotfiles);
+            // `chisle-spill` beneath it must be a real directory, never a symlink.
+            let dir_meta = std::fs::symlink_metadata(dir)?;
+            if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+                return Ok(None);
+            }
             let hash = crate::sol::sha256_hex(text.as_bytes());
             let tool: String = tool_name
                 .chars()
@@ -272,22 +281,70 @@ impl ChisleSession {
                 tool
             };
             let file = dir.join(format!("{tool}-{}.txt", &hash[..12]));
-            if !file.exists() {
-                std::fs::write(&file, text)?;
+            let existing = match std::fs::symlink_metadata(&file) {
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => true,
+                Ok(_) => return Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error),
+            };
+            if !existing {
+                let nonce = SPILL_NONCE.fetch_add(1, Ordering::Relaxed);
+                let temp = dir.join(format!(
+                    ".{tool}-{}.{}.{nonce}.tmp",
+                    &hash[..12],
+                    std::process::id()
+                ));
+                let write_temp = (|| -> std::io::Result<()> {
+                    let mut open = std::fs::OpenOptions::new();
+                    open.write(true).create_new(true);
+                    crate::platform::perms::set_private_mode(&mut open);
+                    let mut handle = open.open(&temp)?;
+                    handle.write_all(text.as_bytes())?;
+                    Ok(())
+                })();
+                if let Err(error) = write_temp {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(error);
+                }
+                match std::fs::symlink_metadata(&file) {
+                    Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                        let _ = std::fs::remove_file(&temp);
+                        return Ok(None);
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&temp);
+                        return Err(error);
+                    }
+                }
+                if let Err(error) = crate::platform::rename_onto(&temp, &file) {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(error);
+                }
             }
             let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)?
                 .filter_map(Result::ok)
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "txt"))
-                .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    if path.extension().is_none_or(|ext| ext != "txt") {
+                        return None;
+                    }
+                    let meta = std::fs::symlink_metadata(&path).ok()?;
+                    if !meta.is_file() || meta.file_type().is_symlink() {
+                        return None;
+                    }
+                    Some((meta.modified().ok()?, path))
+                })
                 .collect();
             files.sort_by_key(|file| std::cmp::Reverse(file.0));
             for (_, stale) in files.into_iter().skip(SPILL_KEEP) {
                 let _ = std::fs::remove_file(stale);
             }
-            Ok(file)
+            Ok(Some(file))
         };
         match write() {
-            Ok(file) => Some(file),
+            Ok(file) => file,
             Err(error) => {
                 tracing::debug!(%error, "chisle spill failed; eliding without a recovery copy");
                 None

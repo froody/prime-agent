@@ -228,7 +228,7 @@ pub(crate) fn elide(text: &str, limits: Limits, spill_path: Option<&Path>) -> Op
 }
 
 /// upstream `transform()`: scrub (when `scrub_enabled`) then elide when over `max_chars`; `spill` is called
-/// with the scrubbed text only when elision is needed and returns the recovery path. None unless the
+/// with the raw original `text` only when elision is needed and returns the recovery path. None unless the
 /// result saves >= `MIN_WIN` chars.
 pub(crate) fn transform(
     text: &str,
@@ -246,7 +246,7 @@ pub(crate) fn transform(
         text.to_owned()
     };
     if t.chars().count() > limits.max_chars {
-        let spill_path = spill(&t);
+        let spill_path = spill(text);
         if let Some(elided) = elide(&t, limits, spill_path.as_deref()) {
             t = elided;
         }
