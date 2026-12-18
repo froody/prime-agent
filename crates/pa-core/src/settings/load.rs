@@ -70,6 +70,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "sessionDir",
     "contextSearchPolicy",
     "requestTiming",
+    "turnMeter",
     "pythonCellTimeoutMs",
     "observationPackRepackIntervals",
 ];

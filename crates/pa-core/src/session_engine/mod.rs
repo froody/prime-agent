@@ -58,6 +58,7 @@ pub mod swarm_board;
 pub mod telemetry;
 pub mod tool_bridge;
 pub mod turn_boundary;
+pub mod turn_meter;
 pub mod usage_store;
 
 mod admission;

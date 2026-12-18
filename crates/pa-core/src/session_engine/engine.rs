@@ -366,6 +366,8 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let refinement_settings = settings.reopen();
     let cache_retention_settings = settings.reopen();
     let keepalive_settings = settings.reopen();
+    let turn_meter_settings = settings.reopen();
+    let session_started_at = std::time::Instant::now();
     let intervention_settings = std::sync::Arc::new(std::sync::Mutex::new(settings.reopen()));
     let service_tier_preference = settings.get_default_service_tier();
     // Captured before `settings` moves into the resource loader: the
@@ -985,7 +987,11 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         // disabled) and still marks the turn's dispatch moment.
         transform_context: Some(super::request_timing::instrument_transform_context(
             std::sync::Arc::clone(&request_timing_wiring),
-            sol.wrap_transform_context(super::request_timing::pass_through_transform()),
+            super::turn_meter::wrap_transform_context(
+                std::sync::Arc::new(move || turn_meter_settings.reopen().get_turn_meter()),
+                session_started_at,
+                sol.wrap_transform_context(super::request_timing::pass_through_transform()),
+            ),
         )),
         before_tool_call: Some(super::interventions::tool_risk_gate::hook(
             std::sync::Arc::clone(&intervention_runner),

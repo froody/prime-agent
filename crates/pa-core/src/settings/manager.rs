@@ -1059,6 +1059,13 @@ impl SettingsManager {
         self.merged.request_timing.unwrap_or(false)
     }
 
+    /// `turnMeter`: opt-in (unset means OFF) — appends a 1-line model-visible
+    /// `[turn-meter]` summary after turns with recorded token usage.
+    #[must_use]
+    pub fn get_turn_meter(&self) -> bool {
+        self.merged.turn_meter.unwrap_or(false)
+    }
+
     #[must_use]
     pub fn get_session_dir(&self) -> Option<std::path::PathBuf> {
         let session_dir = self.merged.session_dir.as_ref()?;

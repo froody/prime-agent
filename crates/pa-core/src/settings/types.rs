@@ -499,6 +499,10 @@ pub struct Settings {
     /// Log per-request provider timing phases to the diagnostic log
     /// (unset means OFF, exactly the TS default).
     pub request_timing: Option<bool>,
+    /// Append a compact 1-line model-visible `[turn-meter]` summary of turns,
+    /// context usage, cumulative tokens/cost, and elapsed minutes to LLM turns
+    /// after the first completed turn (unset means ON).
+    pub turn_meter: Option<bool>,
     /// Rust-only `contextSearchPolicy`; unset is [`ContextSearchPolicy::Default`].
     pub context_search_policy: Option<ContextSearchPolicy>,
     /// Rust-only `observationPackRepackIntervals`: `provider/model-id` to the
