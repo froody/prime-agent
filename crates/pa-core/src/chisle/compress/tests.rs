@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::{duplicate_marker, elide, scrub, transform, Limits};
+use super::{duplicate_marker, elide, scrub, transform, Limits, TransformOptions};
 
 fn big_output(lines: usize) -> String {
     let x = "x".repeat(80);
@@ -176,26 +176,116 @@ fn transform_scrubs_medium_output_and_skips_trivial_wins() {
     );
     let spill_never = |_: &str| -> Option<PathBuf> { panic!("no elision needed") };
     assert_eq!(
-        transform(&noisy, Limits::DEFAULT, true, spill_never),
+        transform(
+            &noisy,
+            TransformOptions {
+                limits: Limits::DEFAULT,
+                scrub: true,
+                filters: true,
+                command: None,
+            },
+            spill_never,
+        ),
         Some(format!(
             "✓ ok\n... [chisle: line repeated 50×] ...\n{}",
             "tail ".repeat(300).trim_end()
         ))
     );
     assert_eq!(
-        transform(&"z".repeat(2000), Limits::DEFAULT, true, spill_never),
+        transform(
+            &"z".repeat(2000),
+            TransformOptions {
+                limits: Limits::DEFAULT,
+                scrub: true,
+                filters: true,
+                command: None,
+            },
+            spill_never,
+        ),
         None
     );
-    assert_eq!(transform(&noisy, Limits::DEFAULT, false, spill_never), None);
+    assert_eq!(
+        transform(
+            &noisy,
+            TransformOptions {
+                limits: Limits::DEFAULT,
+                scrub: false,
+                filters: true,
+                command: None,
+            },
+            spill_never,
+        ),
+        None
+    );
+}
+
+#[test]
+fn transform_runs_command_filters_below_scrub_min_and_respects_kill_switch() {
+    let raw = [
+        "On branch main",
+        "Changes not staged for commit:",
+        "  (use \"git add <file>...\" to update what will be committed)",
+        "\tmodified:   src/a.js",
+    ]
+    .join("\n");
+    let spill_never = |_: &str| -> Option<PathBuf> { panic!("no elision needed") };
+    assert_eq!(
+        transform(
+            &raw,
+            TransformOptions {
+                limits: Limits::DEFAULT,
+                scrub: true,
+                filters: true,
+                command: Some("git status"),
+            },
+            spill_never,
+        ),
+        Some("* main\n M src/a.js".to_string())
+    );
+    assert_eq!(
+        transform(
+            &raw,
+            TransformOptions {
+                limits: Limits::DEFAULT,
+                scrub: true,
+                filters: false,
+                command: Some("git status"),
+            },
+            spill_never,
+        ),
+        None
+    );
+    assert_eq!(
+        transform(
+            &raw,
+            TransformOptions {
+                limits: Limits::DEFAULT,
+                scrub: true,
+                filters: true,
+                command: Some("git status | cat"),
+            },
+            spill_never,
+        ),
+        None
+    );
 }
 
 #[test]
 fn transform_elides_oversized_output_and_spills_raw_original() {
     let raw = format!("\x1b[32m{}\x1b[0m  ", big_output(500));
-    let out = transform(&raw, Limits::DEFAULT, true, |spilled| {
-        assert_eq!(spilled, raw);
-        Some(PathBuf::from("/s/out.txt"))
-    })
+    let out = transform(
+        &raw,
+        TransformOptions {
+            limits: Limits::DEFAULT,
+            scrub: true,
+            filters: true,
+            command: None,
+        },
+        |spilled| {
+            assert_eq!(spilled, raw);
+            Some(PathBuf::from("/s/out.txt"))
+        },
+    )
     .expect("elides");
     assert!(out.contains(
         "... [chisle: elided 400 lines, kept first 60, last 40. Full output: /s/out.txt (grep it, do not re-run)] ..."

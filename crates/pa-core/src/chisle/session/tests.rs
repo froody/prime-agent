@@ -113,7 +113,7 @@ fn large_output_is_elided_with_a_recovery_copy() {
     let chisle = session(Some(artifacts.path()));
     let log = build_log(500);
     let compressed = chisle
-        .compress("bash", "call-1", &[text(&log), text("ok")], &[])
+        .compress("bash", "call-1", None, &[text(&log), text("ok")], &[])
         .unwrap();
     let spill = artifacts.path().join(SPILL_DIR);
     let spilled: Vec<_> = std::fs::read_dir(&spill).unwrap().collect();
@@ -132,6 +132,36 @@ fn large_output_is_elided_with_a_recovery_copy() {
         chisle.saved_chars(),
         log.chars().count() - expected.chars().count()
     );
+}
+
+#[test]
+fn command_filter_applies_to_short_bash_output_and_records_saved_chars() {
+    let chisle = session(None);
+    let raw = [
+        "On branch main",
+        "Changes not staged for commit:",
+        "  (use \"git add <file>...\" to update what will be committed)",
+        "\tmodified:   src/a.js",
+    ]
+    .join("\n");
+    let compressed = chisle
+        .compress("bash", "call-1", Some("git status"), &[text(&raw)], &[])
+        .unwrap();
+    let expected = "* main\n M src/a.js";
+    assert_eq!(texts(&compressed), vec![expected]);
+    assert_eq!(
+        chisle.saved_chars(),
+        raw.chars().count() - expected.chars().count()
+    );
+    assert!(chisle
+        .compress(
+            "bash",
+            "call-2",
+            Some("git status | cat"),
+            &[text(&raw)],
+            &[]
+        )
+        .is_none());
 }
 
 #[test]
@@ -155,9 +185,13 @@ fn spill_accepts_symlinked_artifact_root_but_rejects_symlinks_inside_spill_dir()
 
     // Symlinked artifact root is accepted, and repeated same-hash spill reuses the file.
     let chisle = session(Some(&linked_artifacts));
-    let first = chisle.spill("bash", "raw output").expect("writes through symlinked root");
+    let first = chisle
+        .spill("bash", "raw output")
+        .expect("writes through symlinked root");
     assert_eq!(std::fs::read_to_string(&first).unwrap(), "raw output");
-    let second = chisle.spill("bash", "raw output").expect("reuses regular spill file");
+    let second = chisle
+        .spill("bash", "raw output")
+        .expect("reuses regular spill file");
     assert_eq!(first, second);
 
     // Planted symlink at target spill path is refused and never overwritten.

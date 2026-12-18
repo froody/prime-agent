@@ -21,12 +21,13 @@ const DEFAULT_TOOLS: &[&str] = &["bash"];
 const NEVER_COMPRESS: &[&str] = &["edit", "read", "write"];
 
 /// Tool-output compression settings (upstream `CHISLE_COMPRESS_*`).
-// Four independent kill switches, one per upstream env var; a state enum
-// would encode 16 combinations nobody names.
+// Five independent kill switches, one per upstream env var; a state enum
+// would encode 32 combinations nobody names.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompressConfig {
     pub enabled: bool,
+    pub filters: bool,
     pub scrub: bool,
     pub dedup: bool,
     pub spill: bool,
@@ -105,6 +106,7 @@ struct FileSections {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct FileCompress {
     enabled: Option<bool>,
+    filters: Option<bool>,
     scrub: Option<bool>,
     dedup: Option<bool>,
     spill: Option<bool>,
@@ -157,6 +159,7 @@ fn resolve(file: Option<ChisleFile>, env: impl Fn(&str) -> Option<String>) -> Ch
         },
         compress: CompressConfig {
             enabled: env_on("CHISLE_COMPRESS", compress.enabled),
+            filters: env_on("CHISLE_COMPRESS_FILTERS", compress.filters),
             scrub: env_on("CHISLE_COMPRESS_SCRUB", compress.scrub),
             dedup: env_on("CHISLE_COMPRESS_DEDUP", compress.dedup),
             spill: env_on("CHISLE_COMPRESS_SPILL", compress.spill),
@@ -195,6 +198,7 @@ mod tests {
             },
             compress: CompressConfig {
                 enabled: true,
+                filters: true,
                 scrub: true,
                 dedup: true,
                 spill: true,
@@ -222,13 +226,14 @@ mod tests {
         .unwrap();
         let env = |name: &str| match name {
             "CHISLE_DEFAULT_MODE" => Some("ON".to_string()),
-            "CHISLE_COMPRESS_DEDUP" => Some("0".to_string()),
+            "CHISLE_COMPRESS_FILTERS" | "CHISLE_COMPRESS_DEDUP" => Some("0".to_string()),
             "CHISLE_COMPRESS_HEAD_LINES" => Some("10".to_string()),
             "CHISLE_COMPRESS_TAIL_LINES" => Some("junk".to_string()),
             _ => None,
         };
         let mut expected = defaults(true);
         expected.sections.prose = false;
+        expected.compress.filters = false;
         expected.compress.dedup = false;
         expected.compress.spill = false;
         expected.compress.limits = Limits {

@@ -18,7 +18,7 @@ use pa_agent::agent_loop::AfterToolCallFn;
 use pa_agent::types::{AfterToolCallResult, AgentMessage, Message, ToolResultContent};
 use pa_types::session::{CustomMessage, FileEntry};
 
-use super::compress::{duplicate_marker, transform, DEDUP_MIN};
+use super::compress::{duplicate_marker, transform, TransformOptions, DEDUP_MIN};
 use super::config::ChisleConfig;
 use super::mode::{rules_text, Mode};
 
@@ -152,9 +152,29 @@ impl ChisleSession {
                 {
                     return Ok(overrides);
                 }
+                let command = match &context.args {
+                    serde_json::Value::Object(map) => map
+                        .get("command")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    serde_json::Value::String(raw) => {
+                        serde_json::from_str::<serde_json::Value>(raw)
+                            .ok()
+                            .and_then(|val| {
+                                val.get("command")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string)
+                            })
+                    }
+                    serde_json::Value::Null
+                    | serde_json::Value::Bool(_)
+                    | serde_json::Value::Number(_)
+                    | serde_json::Value::Array(_) => None,
+                };
                 let Some(content) = session.compress(
                     &context.tool_call.name,
                     &context.tool_call.id,
+                    command.as_deref(),
                     &context.result.content,
                     &context.context.messages,
                 ) else {
@@ -172,6 +192,7 @@ impl ChisleSession {
         &self,
         tool_name: &str,
         tool_call_id: &str,
+        command: Option<&str>,
         content: &[ToolResultContent],
         messages: &[AgentMessage],
     ) -> Option<Vec<ToolResultContent>> {
@@ -185,20 +206,26 @@ impl ChisleSession {
                     return block.clone();
                 };
                 let text = &text_block.text;
+                let text_chars = text.chars().count();
                 let updated = self
                     .duplicate(tool_name, tool_call_id, index, text, messages)
                     .or_else(|| {
-                        transform(text, compress.limits, compress.scrub, |kept| {
-                            self.spill(tool_name, kept)
-                        })
+                        transform(
+                            text,
+                            TransformOptions {
+                                limits: compress.limits,
+                                scrub: compress.scrub,
+                                filters: compress.filters,
+                                command,
+                            },
+                            |kept| self.spill(tool_name, kept),
+                        )
                     });
                 match updated {
-                    Some(updated) if updated.len() < text.len() => {
+                    Some(updated) if updated.chars().count() < text_chars => {
                         changed = true;
-                        self.saved_chars.fetch_add(
-                            text.chars().count() - updated.chars().count(),
-                            Ordering::Relaxed,
-                        );
+                        self.saved_chars
+                            .fetch_add(text_chars - updated.chars().count(), Ordering::Relaxed);
                         let mut text_block = text_block.clone();
                         text_block.text = updated;
                         ToolResultContent::Text(text_block)

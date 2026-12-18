@@ -4,11 +4,13 @@
 //!   natural-language toggle.
 //! - [`session`]: per-session mode, the hidden rule rows each admitted turn
 //!   owes, and tool-output compression at the `after_tool_call` seam.
-//! - [`compress`]: the deterministic scrub/elide/dedup text transforms.
+//! - [`compress`]: the deterministic command-filter/scrub/elide/dedup text transforms.
+//! - [`command_filters`]: RTK-style command-aware output filters.
 //! - [`command`]: `/chisle` (toggle, status, help, audit, review).
 //! - [`config`]: `chisle.json` and the `CHISLE_*` environment overrides.
 
 pub(crate) mod command;
+pub(crate) mod command_filters;
 pub(crate) mod compress;
 pub mod config;
 pub(crate) mod mode;

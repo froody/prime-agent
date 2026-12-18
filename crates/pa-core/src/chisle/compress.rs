@@ -11,6 +11,8 @@ use std::sync::LazyLock;
 
 use fancy_regex::Regex;
 
+use super::command_filters::filter_command;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limits {
     pub(crate) max_chars: usize,
@@ -227,31 +229,55 @@ pub(crate) fn elide(text: &str, limits: Limits, spill_path: Option<&Path>) -> Op
     (out.chars().count() < text_chars).then_some(out)
 }
 
-/// upstream `transform()`: scrub (when `scrub_enabled`) then elide when over `max_chars`; `spill` is called
-/// with the raw original `text` only when elision is needed and returns the recovery path. None unless the
-/// result saves >= `MIN_WIN` chars.
+/// Options controlling [`transform`].
+#[derive(Clone, Copy)]
+pub(crate) struct TransformOptions<'a> {
+    pub(crate) limits: Limits,
+    pub(crate) scrub: bool,
+    pub(crate) filters: bool,
+    pub(crate) command: Option<&'a str>,
+}
+
+/// Upstream `transform(text, opts)`: command filter (at any size), then scrub,
+/// then elide when still over `max_chars`. `spill` runs only when elision
+/// triggers and receives the raw original `text`. Returns `None` when neither
+/// the command filter shrank the text nor generic tiers saved >= `MIN_WIN`.
 pub(crate) fn transform(
     text: &str,
-    limits: Limits,
-    scrub_enabled: bool,
+    options: TransformOptions<'_>,
     spill: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> Option<String> {
-    let text_chars = text.chars().count();
-    if text_chars <= SCRUB_MIN {
+    if text.is_empty() {
         return None;
     }
-    let mut t = if scrub_enabled {
-        scrub(text)
+    let text_chars = text.chars().count();
+    let filtered = options
+        .filters
+        .then_some(options.command)
+        .flatten()
+        .and_then(|command| filter_command(command, text));
+    let was_filtered = filtered
+        .as_ref()
+        .is_some_and(|out| out.chars().count() < text_chars);
+    let mut t = if let Some(out) = filtered {
+        out
     } else {
+        if text_chars <= SCRUB_MIN {
+            return None;
+        }
         text.to_owned()
     };
-    if t.chars().count() > limits.max_chars {
+    if options.scrub && t.chars().count() > SCRUB_MIN {
+        t = scrub(&t);
+    }
+    if t.chars().count() > options.limits.max_chars {
         let spill_path = spill(text);
-        if let Some(elided) = elide(&t, limits, spill_path.as_deref()) {
+        if let Some(elided) = elide(&t, options.limits, spill_path.as_deref()) {
             t = elided;
         }
     }
-    (t.chars().count() + MIN_WIN <= text_chars).then_some(t)
+    let out_chars = t.chars().count();
+    (out_chars + MIN_WIN <= text_chars || (was_filtered && out_chars < text_chars)).then_some(t)
 }
 
 /// upstream `duplicateMarker(toolName, text, 'earlier')`, plus, when `spill_path` is `Some`, the recovery
