@@ -57,6 +57,10 @@ fn provider(replies: Vec<AssistantMessage>) -> Provider {
     Provider { seen, stream_fn }
 }
 
+fn no_waiting() -> HasWaitingSubagents {
+    Arc::new(|| Box::pin(async { false }))
+}
+
 fn bills() -> (RecordPing, Arc<Mutex<Vec<ModelUsage>>>) {
     let billed = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&billed);
@@ -103,8 +107,12 @@ async fn an_idle_end_of_turn_reply_pings_once_with_long_retention() {
         reply(StopReason::Stop, 50_001),
     ]);
     let (record, billed) = bills();
-    let (wrapped, _keepalive) =
-        wrap_stream_fn(Arc::new(|| true), record, Arc::clone(&provider.stream_fn));
+    let (wrapped, _keepalive) = wrap_stream_fn(
+        Arc::new(|| true),
+        no_waiting(),
+        record,
+        Arc::clone(&provider.stream_fn),
+    );
 
     send(&wrapped, opus(), context("tool turn")).await;
     idle(PING_DELAY * 2).await;
@@ -164,6 +172,7 @@ async fn no_ping_when_it_cannot_pay_or_the_user_returns() {
         let (record, _) = bills();
         let (wrapped, _keepalive) = wrap_stream_fn(
             Arc::new(move || enabled),
+            no_waiting(),
             record,
             Arc::clone(&provider.stream_fn),
         );
@@ -177,8 +186,12 @@ async fn no_ping_when_it_cannot_pay_or_the_user_returns() {
         reply(StopReason::ToolUse, 50_000),
     ]);
     let (record, _) = bills();
-    let (wrapped, _keepalive) =
-        wrap_stream_fn(Arc::new(|| true), record, Arc::clone(&provider.stream_fn));
+    let (wrapped, _keepalive) = wrap_stream_fn(
+        Arc::new(|| true),
+        no_waiting(),
+        record,
+        Arc::clone(&provider.stream_fn),
+    );
     send(&wrapped, opus(), context("answer")).await;
     idle(PING_DELAY / 2).await;
     send(&wrapped, opus(), context("user is back")).await;
@@ -199,8 +212,12 @@ async fn long_running_tool_pings_every_240s_and_stops_when_tool_finishes() {
         reply(StopReason::Stop, 50_000),
     ]);
     let (record, billed) = bills();
-    let (wrapped, keepalive) =
-        wrap_stream_fn(Arc::new(|| true), record, Arc::clone(&provider.stream_fn));
+    let (wrapped, keepalive) = wrap_stream_fn(
+        Arc::new(|| true),
+        no_waiting(),
+        record,
+        Arc::clone(&provider.stream_fn),
+    );
 
     send(&wrapped, opus(), context("long build")).await;
     let guard = keepalive.arm_tool();
@@ -244,8 +261,12 @@ async fn tool_keepalive_stops_at_break_even_cost_ceiling() {
         reply(StopReason::Stop, 50_000),
     ]);
     let (record, _billed) = bills();
-    let (wrapped, keepalive) =
-        wrap_stream_fn(Arc::new(|| true), record, Arc::clone(&provider.stream_fn));
+    let (wrapped, keepalive) = wrap_stream_fn(
+        Arc::new(|| true),
+        no_waiting(),
+        record,
+        Arc::clone(&provider.stream_fn),
+    );
 
     send(&wrapped, model, context("expensive wait")).await;
     let _guard = keepalive.arm_tool();
@@ -274,8 +295,12 @@ async fn tool_keepalive_skips_when_5m_ttl_already_expired() {
         reply(StopReason::Stop, 50_000),
     ]);
     let (record, _billed) = bills();
-    let (wrapped, keepalive) =
-        wrap_stream_fn(Arc::new(|| true), record, Arc::clone(&provider.stream_fn));
+    let (wrapped, keepalive) = wrap_stream_fn(
+        Arc::new(|| true),
+        no_waiting(),
+        record,
+        Arc::clone(&provider.stream_fn),
+    );
 
     send(&wrapped, opus(), context("late arm")).await;
     idle(CACHE_TTL + Duration::from_secs(1)).await;
@@ -346,7 +371,7 @@ async fn tool_completion_and_cancel_immediately_abort_in_flight_keepalive_reques
     });
 
     let (record, _billed) = bills();
-    let (wrapped, keepalive) = wrap_stream_fn(Arc::new(|| true), record, stream_fn);
+    let (wrapped, keepalive) = wrap_stream_fn(Arc::new(|| true), no_waiting(), record, stream_fn);
     send(&wrapped, opus(), context("slow ping")).await;
 
     let release_tool = Arc::new(tokio::sync::Notify::new());
@@ -390,4 +415,107 @@ async fn tool_completion_and_cancel_immediately_abort_in_flight_keepalive_reques
 
     release_tool.notify_one();
     tool_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn subagent_wait_keeps_pinging_at_read_rate_while_subagents_run_then_stops() {
+    let waiting = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let waiting_probe: HasWaitingSubagents = {
+        let waiting = Arc::clone(&waiting);
+        Arc::new(move || {
+            let active = waiting.load(std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move { active })
+        })
+    };
+    let provider = provider(vec![
+        reply(StopReason::Stop, 50_000),
+        reply(StopReason::Stop, 50_000),
+        reply(StopReason::Stop, 50_000),
+        reply(StopReason::Stop, 50_000),
+    ]);
+    let (record, billed) = bills();
+    let (wrapped, _keepalive) = wrap_stream_fn(
+        Arc::new(|| true),
+        waiting_probe,
+        record,
+        Arc::clone(&provider.stream_fn),
+    );
+
+    send(&wrapped, opus(), context("spawned workers")).await;
+    // Two 240s intervals while subagents remain active -> 2 read-rate pings (not Long retention).
+    idle(TOOL_PING_INTERVAL).await;
+    idle(TOOL_PING_INTERVAL).await;
+
+    {
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "initial turn + 2 subagent-wait pings");
+        assert_eq!(seen[1].1.max_tokens, Some(1));
+        assert_ne!(seen[1].1.cache_retention, Some(CacheRetention::Long));
+        assert_eq!(seen[2].1.max_tokens, Some(1));
+        assert_ne!(seen[2].1.cache_retention, Some(CacheRetention::Long));
+    }
+    assert_eq!(billed.lock().unwrap().len(), 2);
+
+    // Once subagents finish, keepalive stops cleanly without sending another ping.
+    waiting.store(false, std::sync::atomic::Ordering::Relaxed);
+    idle(TOOL_PING_INTERVAL * 3).await;
+    assert_eq!(
+        provider.seen.lock().unwrap().len(),
+        3,
+        "no more pings after subagents finish"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn subagent_wait_keepalive_aborts_immediately_when_next_turn_starts() {
+    let ping_started = Arc::new(tokio::sync::Notify::new());
+    let ping_signal_slot: Arc<Mutex<Option<AbortSignal>>> = Arc::new(Mutex::new(None));
+    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let stream_fn: StreamFn = {
+        let ping_started = Arc::clone(&ping_started);
+        let ping_signal_slot = Arc::clone(&ping_signal_slot);
+        let call_count = Arc::clone(&call_count);
+        Arc::new(move |_, _, options| {
+            let n = call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ping_started = Arc::clone(&ping_started);
+            let ping_signal_slot = Arc::clone(&ping_signal_slot);
+            Box::pin(async move {
+                if n == 0 || n == 2 {
+                    let (handle, stream) = event_stream();
+                    handle.end(Some(reply(StopReason::Stop, 50_000)));
+                    return Ok(Box::new(stream) as Box<dyn ModelStream>);
+                }
+                // Call 1 is the subagent-wait keepalive ping; hold it open until aborted.
+                *ping_signal_slot.lock().unwrap() = Some(options.signal.clone());
+                ping_started.notify_one();
+                options.signal.aborted().await;
+                Err(anyhow::anyhow!("aborted"))
+            })
+        })
+    };
+
+    let always_waiting: HasWaitingSubagents = Arc::new(|| Box::pin(async { true }));
+    let (record, _billed) = bills();
+    let (wrapped, _keepalive) =
+        wrap_stream_fn(Arc::new(|| true), always_waiting, record, stream_fn);
+
+    send(&wrapped, opus(), context("spawned workers")).await;
+    tokio::task::yield_now().await;
+    tokio::time::sleep(TOOL_PING_INTERVAL).await;
+    ping_started.notified().await;
+
+    let ping_signal = ping_signal_slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("in-flight subagent-wait ping captured its abort signal");
+    assert!(!ping_signal.is_aborted());
+
+    // Starting the next turn (e.g. a child reply waking the parent) must abort the in-flight ping immediately.
+    send(&wrapped, opus(), context("child replied")).await;
+    assert!(
+        ping_signal.is_aborted(),
+        "in-flight subagent-wait ping must abort immediately when next turn starts"
+    );
 }

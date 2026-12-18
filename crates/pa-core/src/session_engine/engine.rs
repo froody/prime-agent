@@ -960,8 +960,20 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // pings re-send a finished request, so they skip the loop's per-request
     // timing and semantic-edge ids, and bill as `model_usage` rows.
     let keepalive_store = std::sync::Arc::clone(&wiring.usage_store);
+    let keepalive_subagent_host = config.rlm_subagent_host.clone();
+    let waiting_subagents: super::cache_keepalive::HasWaitingSubagents =
+        std::sync::Arc::new(move || {
+            let host = keepalive_subagent_host.clone();
+            Box::pin(async move {
+                match host {
+                    Some(host) => host.active_subagent_count().await.unwrap_or(0) > 0,
+                    None => false,
+                }
+            })
+        });
     let (stream_fn, tool_keepalive) = super::cache_keepalive::wrap_stream_fn(
         std::sync::Arc::new(move || keepalive_settings.reopen().get_prompt_cache_keepalive()),
+        waiting_subagents,
         std::sync::Arc::new(move |usage| {
             let store = std::sync::Arc::clone(&keepalive_store);
             let session_id = session_id_for_keepalive.clone();

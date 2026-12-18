@@ -1,11 +1,13 @@
 //! Prompt-cache keepalive:
-//! - Once a session's turn ends and it goes idle, one ping re-sends the last
-//!   request with long cache retention, so the prompt cache an Anthropic-style
-//!   provider holds for 5 minutes stays for an hour.
-//! - While a tool call runs after a `ToolUse` reply, periodic pings every 240s
-//!   refresh the 5-minute cache at the read rate while cumulative ping spend
-//!   stays below the write-minus-read break-even ceiling, aborting immediately
-//!   when the tool completes or cancels.
+//! - Once a session's turn ends and it goes idle with no running subagents,
+//!   one ping re-sends the last request with long cache retention, so the
+//!   prompt cache an Anthropic-style provider holds for 5 minutes stays for an
+//!   hour.
+//! - While a tool call runs after a `ToolUse` reply, OR while an idle session
+//!   is waiting on running subagents after a `Stop` reply, periodic pings every
+//!   240s refresh the 5-minute cache at the read rate while cumulative ping
+//!   spend stays below the write-minus-read break-even ceiling, aborting
+//!   immediately when tools finish, subagents complete, or the next turn starts.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,6 +44,10 @@ pub type RecordPing = Arc<dyn Fn(ModelUsage) + Send + Sync>;
 /// Read live per ping, so a settings change applies to a running session.
 pub type KeepaliveEnabled = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Checked before each idle keepalive ping so a parent session waiting on
+/// running subagents keeps refreshing its 5-minute cache until they finish.
+pub type HasWaitingSubagents = Arc<dyn Fn() -> pa_agent::BoxFut<'static, bool> + Send + Sync>;
+
 #[derive(Clone)]
 struct LastRequest {
     model: Model,
@@ -49,12 +55,12 @@ struct LastRequest {
     options: StreamRequestOptions,
 }
 
-struct ActiveToolKeepalive {
+struct ActiveKeepalive {
     abort: AbortController,
     handle: tokio::task::JoinHandle<()>,
 }
 
-impl ActiveToolKeepalive {
+impl ActiveKeepalive {
     fn abort_now(self) {
         self.abort.abort();
         self.handle.abort();
@@ -71,22 +77,23 @@ struct ToolKeepaliveTarget {
     pings_sent: usize,
 }
 
-/// One session's ping schedule: every request cancels the pending idle ping and
-/// any active tool keepalive; a qualifying end-of-turn reply schedules one idle
-/// promotion ping, and a qualifying `ToolUse` reply arms periodic refreshes
-/// while tools are actively executing.
+/// One session's ping schedule: every request cancels any pending idle/subagent
+/// keepalive and any active tool keepalive; a qualifying end-of-turn reply
+/// refreshes periodically while subagents run (or schedules one idle promotion
+/// ping when none are running), and a qualifying `ToolUse` reply arms periodic
+/// refreshes while tools are actively executing.
 struct Schedule {
     generation: u64,
-    idle_pending: Option<tokio::task::JoinHandle<()>>,
+    idle_task: Option<ActiveKeepalive>,
     active_tools: usize,
     tool_target: Option<ToolKeepaliveTarget>,
-    tool_task: Option<ActiveToolKeepalive>,
+    tool_task: Option<ActiveKeepalive>,
 }
 
 impl Drop for Schedule {
     fn drop(&mut self) {
-        if let Some(pending) = self.idle_pending.take() {
-            pending.abort();
+        if let Some(task) = self.idle_task.take() {
+            task.abort_now();
         }
         if let Some(task) = self.tool_task.take() {
             task.abort_now();
@@ -96,6 +103,7 @@ impl Drop for Schedule {
 
 struct KeepaliveShared {
     enabled: KeepaliveEnabled,
+    waiting_subagents: HasWaitingSubagents,
     record: RecordPing,
     inner: StreamFn,
     schedule: Mutex<Schedule>,
@@ -166,7 +174,7 @@ fn maybe_start_tool_task(shared: &Arc<KeepaliveShared>, guard: &mut Schedule) {
     let handle = tokio::spawn(async move {
         run_tool_keepalive(shared, generation, signal).await;
     });
-    guard.tool_task = Some(ActiveToolKeepalive { abort, handle });
+    guard.tool_task = Some(ActiveKeepalive { abort, handle });
 }
 
 /// Whether a model's cache pricing makes a ping pay: it bills cache writes,
@@ -207,16 +215,18 @@ fn cached_tokens(usage: &Usage) -> u64 {
 /// history; their usage goes to `record`.
 pub(crate) fn wrap_stream_fn(
     enabled: KeepaliveEnabled,
+    waiting_subagents: HasWaitingSubagents,
     record: RecordPing,
     inner: StreamFn,
 ) -> (StreamFn, ToolKeepaliveController) {
     let shared = Arc::new(KeepaliveShared {
         enabled,
+        waiting_subagents,
         record,
         inner,
         schedule: Mutex::new(Schedule {
             generation: 0,
-            idle_pending: None,
+            idle_task: None,
             active_tools: 0,
             tool_target: None,
             tool_task: None,
@@ -231,8 +241,8 @@ pub(crate) fn wrap_stream_fn(
                 .schedule
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(pending) = schedule.idle_pending.take() {
-                pending.abort();
+            if let Some(task) = schedule.idle_task.take() {
+                task.abort_now();
             }
             if let Some(task) = schedule.tool_task.take() {
                 task.abort_now();
@@ -273,14 +283,21 @@ pub(crate) fn wrap_stream_fn(
                 }
                 match reply.stop_reason {
                     StopReason::Stop => {
+                        let abort = AbortController::new();
+                        let signal = abort.signal();
                         let shared_for_idle = Arc::clone(&shared);
-                        guard.idle_pending = Some(tokio::spawn(async move {
-                            tokio::time::sleep(PING_DELAY).await;
-                            if (shared_for_idle.enabled)() {
-                                idle_ping(&shared_for_idle.inner, last, &shared_for_idle.record)
-                                    .await;
-                            }
-                        }));
+                        let handle = tokio::spawn(async move {
+                            run_idle_or_subagent_keepalive(
+                                shared_for_idle,
+                                generation,
+                                last,
+                                cache_tokens,
+                                started,
+                                signal,
+                            )
+                            .await;
+                        });
+                        guard.idle_task = Some(ActiveKeepalive { abort, handle });
                     }
                     StopReason::ToolUse => {
                         let Some((ping_cost_usd, break_even_ceiling_usd)) =
@@ -408,10 +425,121 @@ async fn run_tool_keepalive(
     }
 }
 
+/// Idle / subagent-wait keepalive loop after a `Stop` reply:
+/// - While running subagents exist, refreshes the 5-minute cache every
+///   [`TOOL_PING_INTERVAL`] at the read rate under the write-minus-read
+///   break-even ceiling.
+/// - When no subagents are running on the first check, waits the remaining
+///   delay to [`PING_DELAY`] and sends one long-retention promotion ping.
+/// - When subagents finish after one or more refreshes, stops cleanly.
+async fn run_idle_or_subagent_keepalive(
+    shared: Arc<KeepaliveShared>,
+    generation: u64,
+    last: LastRequest,
+    cache_tokens: u64,
+    started: Instant,
+    abort_signal: AbortSignal,
+) {
+    let economics = tool_keepalive_economics(&last.model, cache_tokens);
+    let mut cache_t0 = started;
+    let mut spent_usd = 0.0;
+    let mut pings_sent = 0usize;
+
+    loop {
+        let sleep_until = cache_t0 + TOOL_PING_INTERVAL;
+        tokio::select! {
+            biased;
+            () = abort_signal.aborted() => return,
+            () = tokio::time::sleep_until(sleep_until) => {}
+        }
+
+        if abort_signal.is_aborted() || !generation_is_current(&shared, generation) {
+            return;
+        }
+
+        let waiting = tokio::select! {
+            biased;
+            () = abort_signal.aborted() => return,
+            waiting = (shared.waiting_subagents)() => waiting,
+        };
+
+        if abort_signal.is_aborted() || !generation_is_current(&shared, generation) {
+            return;
+        }
+
+        if waiting {
+            if let Some((ping_cost_usd, break_even_ceiling_usd)) = economics {
+                let now = Instant::now();
+                if pings_sent >= MAX_TOOL_PINGS
+                    || spent_usd + ping_cost_usd >= break_even_ceiling_usd
+                    || now.saturating_duration_since(cache_t0) >= CACHE_TTL
+                    || !(shared.enabled)()
+                {
+                    return;
+                }
+                cache_t0 = now;
+                match tool_ping(
+                    &shared.inner,
+                    last.clone(),
+                    abort_signal.clone(),
+                    &shared.record,
+                )
+                .await
+                {
+                    ToolPingOutcome::Refreshed { billed_usd } => {
+                        pings_sent += 1;
+                        let delta = if billed_usd > 0.0 {
+                            billed_usd
+                        } else {
+                            ping_cost_usd
+                        };
+                        spent_usd += delta;
+                        continue;
+                    }
+                    ToolPingOutcome::Failed | ToolPingOutcome::Aborted => return,
+                }
+            }
+            if pings_sent > 0 {
+                return;
+            }
+        } else if pings_sent > 0 {
+            return;
+        }
+
+        let idle_deadline = cache_t0 + PING_DELAY;
+        tokio::select! {
+            biased;
+            () = abort_signal.aborted() => return,
+            () = tokio::time::sleep_until(idle_deadline) => {}
+        }
+        if !abort_signal.is_aborted()
+            && generation_is_current(&shared, generation)
+            && (shared.enabled)()
+        {
+            idle_ping(&shared.inner, last, abort_signal, &shared.record).await;
+        }
+        return;
+    }
+}
+
+fn generation_is_current(shared: &KeepaliveShared, generation: u64) -> bool {
+    shared
+        .schedule
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .generation
+        == generation
+}
+
 /// The long-retention idle ping: the last request as sent, with a one-token
 /// reply. The reasoning setting stays as sent: Anthropic drops the cached
 /// messages when thinking changes. The reply is dropped; only the bill is kept.
-async fn idle_ping(inner: &StreamFn, last: LastRequest, record: &RecordPing) {
+async fn idle_ping(
+    inner: &StreamFn,
+    last: LastRequest,
+    abort_signal: AbortSignal,
+    record: &RecordPing,
+) {
     let LastRequest {
         model,
         context,
@@ -419,12 +547,19 @@ async fn idle_ping(inner: &StreamFn, last: LastRequest, record: &RecordPing) {
     } = last;
     options.cache_retention = Some(CacheRetention::Long);
     options.max_tokens = Some(1);
-    options.signal = AbortSignal::never();
-    let reply = match inner(model.clone(), context, options).await {
-        Ok(mut stream) => stream.result().await,
-        Err(error) => Err(error),
+    options.signal = abort_signal.clone();
+    let request_fut = async {
+        let mut stream = inner(model.clone(), context, options).await?;
+        stream.result().await
     };
-    record_ping_reply(&model, reply, record);
+    let reply = tokio::select! {
+        biased;
+        () = abort_signal.aborted() => return,
+        reply = request_fut => reply,
+    };
+    if !abort_signal.is_aborted() {
+        record_ping_reply(&model, reply, record);
+    }
 }
 
 /// In-flight tool-call keepalive refresh: preserves the request's 5-minute
