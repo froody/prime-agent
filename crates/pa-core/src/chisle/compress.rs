@@ -51,15 +51,13 @@ static TRAILING_WS: LazyLock<Regex> = LazyLock::new(|| {
 static BLANK_RUN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\n{3,}").expect("blank-run regex compiles"));
 
-/// JS `\b` without the `u` flag: a boundary between ASCII word and non-word chars.
-const ASCII_BOUNDARY: &str =
-    r"(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))";
-
+// Letter/digit boundaries, not \b: `_` is a word char, so \b missed severities
+// inside codes like FATAL_MEMORY_PROBE / APP_ERROR_CODE (upstream #38), and
+// `err!` followed by a space has no trailing \b.
 static SALVAGE: LazyLock<Regex> = LazyLock::new(|| {
-    let b = ASCII_BOUNDARY;
-    Regex::new(&format!(
-        r"(?i){b}(error|err!|fail(ed|ure|ing)?|exception|traceback|panic|fatal|denied|refused|timed?[ _-]?out|assert(ion)?|segfault|npe|undefined reference|cannot find|not found|warning){b}"
-    ))
+    Regex::new(
+        r"(?i)(?<![A-Za-z0-9])(?:err!|(?:error|fail(ed|ure|ing)?|exception|traceback|panic|fatal|denied|refused|timed?[ _-]?out|assert(ion)?|segfault|npe|undefined reference|cannot find|not found|warning)(?![A-Za-z0-9]))",
+    )
     .expect("salvage regex compiles")
 });
 

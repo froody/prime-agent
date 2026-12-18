@@ -50,6 +50,27 @@ fn elide_keeps_head_tail_and_salvages_error_lines() {
 }
 
 #[test]
+fn elide_salvages_underscored_codes_and_npm_err_bang() {
+    let mut lines: Vec<String> = big_output(500).split('\n').map(str::to_owned).collect();
+    lines[200] = "probe: FATAL_MEMORY_PROBE triggered".to_owned();
+    lines[210] = "status: APP_ERROR_CODE=42".to_owned();
+    lines[220] = "npm ERR! code ERESOLVE".to_owned();
+    lines[230] = "benign: myfatal2 stderr! unfailing".to_owned();
+    let out = elide(&lines.join("\n"), Limits::DEFAULT, None).expect("shrinks");
+    let expected = [
+        lines[..60].join("\n"),
+        "... [chisle: elided 400 lines, kept first 60, last 40, and 3 error-like line(s) below.] ..."
+            .to_owned(),
+        lines[200].clone(),
+        lines[210].clone(),
+        lines[220].clone(),
+        lines[460..].join("\n"),
+    ]
+    .join("\n");
+    assert_eq!(out, expected);
+}
+
+#[test]
 fn elide_returns_none_without_a_win() {
     assert_eq!(elide("short", Limits::DEFAULT, None), None);
 }
