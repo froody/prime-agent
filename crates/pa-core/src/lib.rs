@@ -53,6 +53,7 @@ pub mod hooks;
 pub mod kernel;
 pub mod mcp;
 pub mod models;
+pub mod ops;
 pub mod packages;
 pub mod platform;
 pub mod prompts;

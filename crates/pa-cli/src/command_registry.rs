@@ -125,12 +125,33 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     ),
     CommandSpec::new(
         &["doctor"],
-        "doctor [--fix] [--json]",
-        "Inspect and safely clean up background services",
+        "doctor [--env] [--fix] [--json]",
+        "Inspect background services and run offline environment checks",
     )
     .options(&[
+        "--env   Run offline environment, permissions, proxy, tools, and disk self-checks",
         "--fix   Remove stale sockets and stop idle orphaned services",
         "--json  Print JSON",
+    ]),
+    CommandSpec::new(
+        &["gc"],
+        "gc [--days N] [--dry-run] [--json]",
+        "Reclaim disk space from old trash, orphan traces, and rotated logs",
+    )
+    .options(&[
+        "--days N    Remove eligible items older than N days (default: 30)",
+        "--dry-run   Report what would be removed without deleting files",
+        "--json      Print JSON",
+    ]),
+    CommandSpec::new(
+        &["stats"],
+        "stats [--days N] [--by-model] [--json]",
+        "Show token usage and estimated cost across Prime Agent, Codex, and Claude Code",
+    )
+    .options(&[
+        "--days N     Look back N days (default: 7)",
+        "--by-model   Break totals down by harness and model",
+        "--json       Print JSON",
     ]),
     CommandSpec::new(
         &["incident"],

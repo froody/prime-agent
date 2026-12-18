@@ -181,6 +181,8 @@ pub fn handle_public_command(args: &[String]) -> PublicCommandResult {
         "schedule" => run_nested_agent_command("schedule", "cron", &rest),
         "status" => run_status(&rest),
         "doctor" => run_doctor(&rest),
+        "gc" => handled_with_exit(crate::ops_command::run_gc_command(&rest)),
+        "stats" => handled_with_exit(crate::ops_command::run_stats_command(&rest)),
         "telemetry" => run_telemetry(&rest),
         "incident" => run_incident_command(&rest),
         "shutdown" => run_shutdown(&rest),
@@ -477,9 +479,14 @@ fn run_status(args: &[String]) -> PublicCommandResult {
 }
 
 fn run_doctor(args: &[String]) -> PublicCommandResult {
-    let Some(options) = parse_boolean_options(args, &["--fix", "--json"], "doctor") else {
+    let Some(options) = parse_boolean_options(args, &["--env", "--fix", "--json"], "doctor") else {
         return handled_failed();
     };
+    if options.contains("--env") {
+        return handled_with_exit(crate::ops_command::run_doctor_env(
+            options.contains("--json"),
+        ));
+    }
     // `doctor` inspects; `doctor --fix` reaps clearly-safe services.
     if options.contains("--fix") {
         daemon_discovery::run_reap(
@@ -491,6 +498,10 @@ fn run_doctor(args: &[String]) -> PublicCommandResult {
             options.contains("--json"),
             &daemon_discovery::current_state_root(),
         );
+        if !options.contains("--json") {
+            println!();
+            let _ = crate::ops_command::run_doctor_env(false);
+        }
     }
     handled()
 }
