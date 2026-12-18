@@ -362,6 +362,7 @@ mod tests {
                 StatusKind::Info,
                 StatusKind::Warning,
                 StatusKind::Error,
+                StatusKind::Diff,
             ]))
                 .prop_map(|(text, kind)| ChatEntry::Status { text, kind }),
             1 => markdown_text().prop_map(|text| ChatEntry::User { text }),

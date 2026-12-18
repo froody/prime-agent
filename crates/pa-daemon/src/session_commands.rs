@@ -1,5 +1,5 @@
-//! Daemon-side session slash-command execution: `run_prompt` parses the four
-//! session commands before admission — they never reach the model loop, and
+//! Daemon-side session slash-command execution: `run_prompt` parses session
+//! commands before admission — they never reach the model loop, and
 //! a command admitted through `run_turn` would wait for an `AgentStart` that
 //! never arrives (the spin fix). `/compact` emits the echo row and
 //! `compaction_start` before the summarizer, the settled `compaction_end` after.
@@ -247,6 +247,13 @@ mod tests {
         assert_eq!(command.name, "goal");
         assert_eq!(command.args, "status");
         assert!(parse_prompt_session_command("plain prompt").is_none());
+        // Snapshot commands route as session commands.
+        let undo = parse_prompt_session_command("/undo --force").unwrap();
+        assert_eq!(undo.name, "undo");
+        assert_eq!(undo.args, "--force");
+        let diff = parse_prompt_session_command("/diff all src/lib.rs").unwrap();
+        assert_eq!(diff.name, "diff");
+        assert_eq!(diff.args, "all src/lib.rs");
         // Client commands are not session commands.
         assert!(parse_prompt_session_command("/model").is_none());
     }

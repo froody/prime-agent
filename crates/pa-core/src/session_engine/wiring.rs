@@ -120,6 +120,20 @@ impl AgentSession {
         self.chisle.as_ref()
     }
 
+    /// Install the session's per-turn snapshot controller.
+    pub fn set_snapshots(
+        &mut self,
+        snapshots: std::sync::Arc<crate::snapshots::SnapshotTurnController>,
+    ) {
+        self.snapshots = Some(snapshots);
+    }
+
+    /// The session's per-turn snapshot controller, when installed.
+    #[must_use]
+    pub fn snapshots(&self) -> Option<&std::sync::Arc<crate::snapshots::SnapshotTurnController>> {
+        self.snapshots.as_ref()
+    }
+
     /// Bind the telemetry handle the `skill_use_count` counter counts
     /// through (the engine wiring owns the telemetry lifetime and
     /// installs it once the session telemetry is assembled).

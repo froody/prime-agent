@@ -567,6 +567,21 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             session_artifact_dir.as_deref(),
         ))
     };
+    // Per-turn working-directory snapshots (`/undo`, `/diff`): enabled on
+    // root sessions so subagent swarms never contend on the parent's
+    // snapshot lock while their edits stay inside the parent's turn window.
+    let snapshots = (config.rlm_depth.unwrap_or(0) == 0
+        && !config.refine_child
+        && config.factory_contract.is_none())
+    .then(|| {
+        std::sync::Arc::new(crate::snapshots::SnapshotTurnController::new(
+            std::sync::Arc::new(crate::snapshots::SnapshotStore::new(
+                &config.agent_dir,
+                session_artifact_dir.as_deref(),
+                &cwd,
+            )),
+        ))
+    });
     // The only sessions whose `refine.*` host requests register and the
     // compact-trigger auto-refine may run for.
     let auto_refine_allowed = config.rlm_depth.unwrap_or(0) == 0 && local_harness_dir.is_some();
@@ -1007,10 +1022,26 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                 ),
             ),
         )),
-        before_tool_call: Some(super::interventions::tool_risk_gate::hook(
-            std::sync::Arc::clone(&intervention_runner),
-            tool_confirmation_host,
-        )),
+        before_tool_call: {
+            let risk_gate = super::interventions::tool_risk_gate::hook(
+                std::sync::Arc::clone(&intervention_runner),
+                tool_confirmation_host,
+            );
+            let snapshots = snapshots.clone();
+            Some(std::sync::Arc::new(move |context, signal| {
+                let risk_gate = std::sync::Arc::clone(&risk_gate);
+                let snapshots = snapshots.clone();
+                Box::pin(async move {
+                    // Gate only the first tool call of a turn until the
+                    // background turn-start snapshot has finished (never
+                    // delays the first LLM call or first paint).
+                    if let Some(snapshots) = snapshots {
+                        snapshots.wait_for_tools_gate().await;
+                    }
+                    risk_gate(context, signal).await
+                })
+            }))
+        },
         // Prompt-injection guard innermost (on raw tool output), then SoL
         // Evidence-Preserving Reducer + Action Fusion counting, then Chisle
         // tool-output compression over what they left, and on-demand project
@@ -1054,6 +1085,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         on_run_start: {
             let spin_detector = std::sync::Arc::clone(&spin_detector);
             let progress_reminder = progress_reminder.clone();
+            let snapshots = snapshots.clone();
             Some(std::sync::Arc::new(move || {
                 spin_detector
                     .lock()
@@ -1064,6 +1096,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .reset(std::time::Instant::now());
+                }
+                if let Some(snapshots) = &snapshots {
+                    snapshots.start_turn_background();
                 }
             }))
         },
@@ -1182,6 +1217,21 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // model-visible list only shapes the prompt, pre-import, and counts.
     session.set_skills(resources.skills.clone());
     session.set_chisle(chisle);
+    if let Some(snapshots) = snapshots {
+        let snapshots_on_end = std::sync::Arc::clone(&snapshots);
+        agent
+            .subscribe(move |event, _signal| {
+                let snapshots = std::sync::Arc::clone(&snapshots_on_end);
+                Box::pin(async move {
+                    if matches!(event, pa_agent::types::AgentEvent::AgentEnd { .. }) {
+                        snapshots.finish_turn_background();
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+        session.set_snapshots(snapshots);
+    }
     session.set_image_model_router(config.image_model_router.clone());
     // The semantic-edge handoff: the daemon's child registry and retry
     // park read the recorder; the side question keeps the pre-semantic

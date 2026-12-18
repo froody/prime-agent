@@ -64,6 +64,9 @@ impl AgentSession {
         prompt_messages.extend(self.chisle_turn_row().await);
         let custom_row = session_message_to_loop(&SessionAgentMessage::Custom(message.clone()))
             .ok_or_else(|| anyhow::anyhow!("injected custom message conversion failed"))?;
+        if let Some(snapshots) = &self.snapshots {
+            snapshots.set_pending_label(&message.custom_type);
+        }
         // The dispatch-time routing fires for every dispatched turn; injected
         // rows do not re-run the route decision (a goal objective start's
         // images ride the row's content and the row runs on the session's
@@ -319,6 +322,9 @@ impl AgentSession {
         // normalizes each submission at queue time; this engine
         // normalizes every row at the shared admission).
         prompt_messages.extend(self.normalized_batch_rows(&options.batch, expand));
+        if let Some(snapshots) = &self.snapshots {
+            snapshots.set_pending_label(&normalized);
+        }
         if options.return_after_accepted {
             // `returnAfterAccepted`: this prompt never started, so its
             // route must not survive (the failure path unwinds it like

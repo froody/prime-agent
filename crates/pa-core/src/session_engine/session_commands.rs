@@ -196,6 +196,8 @@ pub async fn execute_session_command(
         "goal" => execute_goal(engine, command, images, &mut execution).await,
         "autonomous" => execute_autonomous(params, command, &mut execution),
         "chisle" => execute_chisle(engine, command, &mut execution).await,
+        "undo" => execute_undo(engine, command, &mut execution).await,
+        "diff" => execute_diff(engine, command, &mut execution).await,
         other => Err(format!("Unknown session command: {other}")),
     };
     if let Err(message) = result {
@@ -473,6 +475,72 @@ async fn execute_chisle(
         timestamp: now_millis(),
         rest: serde_json::Map::default(),
     });
+    Ok(())
+}
+
+/// `/undo [--force|list]`: 3-way-merge undo of the last turn's edits,
+/// preserving non-overlapping human edits and failing closed on conflicts.
+async fn execute_undo(
+    engine: &SessionEngine,
+    command: &SessionSlashCommand,
+    execution: &mut SessionCommandExecution,
+) -> Result<(), String> {
+    let snapshots = engine
+        .session
+        .snapshots()
+        .ok_or_else(|| "Snapshots are unavailable in this session.".to_string())?;
+    let parsed = crate::snapshots::parse_undo_args(&command.args)?;
+    let text = match parsed {
+        crate::snapshots::UndoCommand::List => {
+            let entries = snapshots.list_entries().await;
+            crate::snapshots::format_checkpoint_list(&entries)
+        }
+        crate::snapshots::UndoCommand::Undo(mode) => {
+            let outcome = snapshots
+                .undo(mode)
+                .await
+                .map_err(|error| error.to_string())?;
+            crate::snapshots::format_undo_outcome(&outcome)
+        }
+    };
+    execution.push_message(slash_command_result(
+        command, text, true, "info", None, true,
+    ));
+    Ok(())
+}
+
+/// `/diff [all] [path]`: show file changes since the last turn or session start.
+async fn execute_diff(
+    engine: &SessionEngine,
+    command: &SessionSlashCommand,
+    execution: &mut SessionCommandExecution,
+) -> Result<(), String> {
+    let snapshots = engine
+        .session
+        .snapshots()
+        .ok_or_else(|| "Snapshots are unavailable in this session.".to_string())?;
+    let (scope, path_filter) = crate::snapshots::parse_diff_args(&command.args);
+    let summary = snapshots
+        .diff(scope, path_filter)
+        .await
+        .map_err(|error| error.to_string())?;
+    let (text, severity) = match summary {
+        Some(summary) => {
+            let severity = if summary.files.is_empty() {
+                "info"
+            } else {
+                "diff"
+            };
+            (crate::snapshots::format_diff_summary(&summary), severity)
+        }
+        None => (
+            "No checkpoints recorded in this session yet.".to_string(),
+            "info",
+        ),
+    };
+    execution.push_message(slash_command_result(
+        command, text, true, severity, None, true,
+    ));
     Ok(())
 }
 

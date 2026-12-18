@@ -319,6 +319,7 @@ fn slash_row_entries(
         let kind = match details.get("severity").and_then(Value::as_str) {
             Some("error") => StatusKind::Error,
             Some("warning") => StatusKind::Warning,
+            Some("diff") => StatusKind::Diff,
             _ => StatusKind::Info,
         };
         vec![ChatEntry::Status {
@@ -1263,5 +1264,27 @@ mod tests {
             assert_eq!(plain_rows(&expanded), text, "{expanded:?}");
             assert_eq!(expanded[header.len()][1], gutter, "{expanded:?}");
         }
+    }
+
+    #[test]
+    fn diff_slash_result_decodes_as_diff_status_kind() {
+        let message = serde_json::json!({
+            "role": "custom",
+            "customType": pa_types::slash_commands::SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
+            "content": "1 file changed since last turn\n─── a.txt ───\n-old\n+new",
+            "display": true,
+            "details": {
+                "command": { "name": "diff", "args": "", "text": "/diff" },
+                "success": true,
+                "severity": "diff",
+            }
+        });
+        assert_eq!(
+            custom_message_entries(&message),
+            vec![ChatEntry::Status {
+                text: "1 file changed since last turn\n─── a.txt ───\n-old\n+new".to_string(),
+                kind: StatusKind::Diff,
+            }]
+        );
     }
 }

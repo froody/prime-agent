@@ -5,7 +5,8 @@
 
 use super::AgentView;
 use crate::chat::{
-    render_assistant_with_style, render_text_rows, render_user_block_with_style, ChatEntry,
+    render_assistant_with_style, render_diff_rows, render_text_rows, render_user_block_with_style,
+    ChatEntry,
 };
 use crate::theme::ThemeColor;
 use crate::Line;
@@ -105,14 +106,34 @@ impl AgentView {
         let detail = self.entry_detail(index);
         match entry {
             ChatEntry::Status { text, kind } => {
-                let style = match kind {
-                    crate::chat::StatusKind::Info => self.theme.fg_style(ThemeColor::Dim),
-                    crate::chat::StatusKind::Warning => self.theme.fg_style(ThemeColor::Warning),
-                    crate::chat::StatusKind::Error => self.theme.fg_style(ThemeColor::Error),
-                };
                 let mut rows = Vec::new();
                 rows.push(Vec::new());
-                rows.extend(render_text_rows(text, style, width));
+                match kind {
+                    crate::chat::StatusKind::Info => {
+                        rows.extend(render_text_rows(
+                            text,
+                            self.theme.fg_style(ThemeColor::Dim),
+                            width,
+                        ));
+                    }
+                    crate::chat::StatusKind::Warning => {
+                        rows.extend(render_text_rows(
+                            text,
+                            self.theme.fg_style(ThemeColor::Warning),
+                            width,
+                        ));
+                    }
+                    crate::chat::StatusKind::Error => {
+                        rows.extend(render_text_rows(
+                            text,
+                            self.theme.fg_style(ThemeColor::Error),
+                            width,
+                        ));
+                    }
+                    crate::chat::StatusKind::Diff => {
+                        rows.extend(render_diff_rows(text, &self.theme, width));
+                    }
+                }
                 rows
             }
             ChatEntry::User { text } => {

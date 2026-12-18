@@ -77,6 +77,7 @@ pub enum StatusKind {
     Info,
     Warning,
     Error,
+    Diff,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -315,6 +316,55 @@ pub fn render_text_rows(text: &str, style: Style, width: usize) -> Vec<Line> {
     }
     if out.is_empty() {
         out.push(vec![Span::styled(" ".repeat(width), Style::default())]);
+    }
+    out
+}
+
+/// Render a unified-diff status block with the exact same line-wrapping
+/// geometry as [`render_text_rows`] while coloring each logical line by its
+/// diff prefix (`+`, `-`, `@@`, `─── `, context).
+#[must_use]
+pub fn render_diff_rows(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let content_width = width.saturating_sub(2).max(1);
+    let mut wrapped: Vec<(Line, Style)> = Vec::new();
+    for para in text.split('\n') {
+        let style = if para.starts_with("─── ") || para.starts_with("@@") {
+            theme.fg_style(ThemeColor::Accent)
+        } else if para.starts_with('+') {
+            theme.fg_style(ThemeColor::ToolDiffAdded)
+        } else if para.starts_with('-') {
+            theme.fg_style(ThemeColor::ToolDiffRemoved)
+        } else if para.starts_with(' ') {
+            theme.fg_style(ThemeColor::ToolDiffContext)
+        } else {
+            theme.fg_style(ThemeColor::Dim)
+        };
+        let line: Line = vec![Span::raw(para.to_string())];
+        for piece in crate::width::wrap_line(&line, content_width) {
+            wrapped.push((piece, style));
+        }
+    }
+    if wrapped.is_empty() {
+        wrapped.push((Vec::new(), theme.fg_style(ThemeColor::Dim)));
+    }
+    let row_count = wrapped.len();
+    let mut out = Vec::with_capacity(row_count);
+    for (index, (line, style)) in wrapped.into_iter().enumerate() {
+        let mut row: Line = vec![Span::raw(" ")];
+        let styled: Line = line
+            .into_iter()
+            .map(|span| Span::styled(span.content, style))
+            .collect();
+        row.extend(styled);
+        let padding_style = if index + 1 < row_count {
+            style
+        } else {
+            Style::default()
+        };
+        out.push(pad_to(row, width, padding_style));
     }
     out
 }

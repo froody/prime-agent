@@ -221,6 +221,8 @@ pub struct AgentSession {
     /// The session's Chisle runtime (`None` until the engine wiring
     /// installs it): its owed rule row rides every admitted turn.
     chisle: Option<std::sync::Arc<crate::chisle::ChisleSession>>,
+    /// Per-turn working-directory snapshots and `/undo` + `/diff` coordinator.
+    snapshots: Option<std::sync::Arc<crate::snapshots::SnapshotTurnController>>,
 }
 
 impl AgentSession {
@@ -295,6 +297,7 @@ impl AgentSession {
             refinement_cancel: std::sync::Mutex::default(),
             usage_store,
             chisle: None,
+            snapshots: None,
         };
         this.ensure_harness_digest_context().await?;
         Ok(this)
