@@ -30,6 +30,52 @@ fn scrub_collapses_repeats_and_blank_runs() {
 }
 
 #[test]
+fn scrub_minifies_pretty_json_preserving_strings_and_big_integers() {
+    let pretty = "{\n  \"id\": 1234567890123456789,\n  \"label\": \"a  b \\\"c\\\"\",\n  \"items\": [\n    1,\n    2\n  ]\n}";
+    assert_eq!(
+        scrub(pretty),
+        r#"{"id":1234567890123456789,"label":"a  b \"c\"","items":[1,2]}"#
+    );
+    let invalid = "{ not json\n  at all }";
+    assert_eq!(scrub(invalid), invalid);
+}
+
+#[test]
+fn scrub_collapses_passing_and_progress_runs_unless_broken_by_salvage() {
+    let mut lines = vec![" FAIL  test/price.test.js".to_string()];
+    for i in 0..8 {
+        lines.push(format!("    ✓ case {i} (1 ms)"));
+    }
+    lines.push("    ✓ error handling test PASSED".to_string());
+    for i in 0..5 {
+        lines.push(format!("  Compiling crate_{i} v0.1.0"));
+    }
+    lines.push("Tests: 1 failed, 9 passed".to_string());
+    let expected = [
+        " FAIL  test/price.test.js",
+        "    ✓ case 0 (1 ms)",
+        "    ✓ case 1 (1 ms)",
+        "... [chisle: 5 more passing/progress lines like these] ...",
+        "    ✓ case 7 (1 ms)",
+        "    ✓ error handling test PASSED",
+        "  Compiling crate_0 v0.1.0",
+        "  Compiling crate_1 v0.1.0",
+        "  Compiling crate_2 v0.1.0",
+        "  Compiling crate_3 v0.1.0",
+        "  Compiling crate_4 v0.1.0",
+        "Tests: 1 failed, 9 passed",
+    ]
+    .join("\n");
+    assert_eq!(scrub(&lines.join("\n")), expected);
+    // Data rows that merely look alike are never collapsed.
+    let csv = (0..10)
+        .map(|i| format!("2026-01-{:02},cust{i},{}", i + 1, i * 13))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(scrub(&csv), csv);
+}
+
+#[test]
 fn elide_keeps_head_tail_and_salvages_error_lines() {
     let mut lines: Vec<String> = big_output(500).split('\n').map(str::to_owned).collect();
     lines[250] = "FATAL ERROR: connection refused at db.js:42".to_owned();

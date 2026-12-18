@@ -26,7 +26,7 @@ use serde_json::json;
 
 fn build_log() -> String {
     (0..600)
-        .map(|i| format!("   Compiling crate_{i} v0.1.0"))
+        .map(|i| format!("   processing crate_{i} v0.1.0"))
         .chain(["error[E0308]: mismatched types".to_string()])
         .chain((0..100).map(|i| format!("  checking {i}")))
         .collect::<Vec<_>>()
