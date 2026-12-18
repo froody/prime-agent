@@ -232,6 +232,7 @@ async fn search_matches_names_ids_and_cwd_never_transcripts() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
     let plan = AgentsHeadlessPlan {
         steps: vec![
@@ -383,6 +384,7 @@ async fn ranked_hits_sort_by_relevance_then_recency() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
     let plan = AgentsHeadlessPlan {
         steps: vec![
@@ -467,6 +469,7 @@ async fn ctrl_g_searches_message_text() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
     let plan = AgentsHeadlessPlan {
         steps: vec![

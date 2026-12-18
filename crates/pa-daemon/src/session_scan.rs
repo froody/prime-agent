@@ -10,16 +10,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use pa_types::session::GitContext;
+
 use crate::session_store::{
     parse_session_header_line, persist_info_sidecar, read_first_line_bounded_from,
-    read_session_info_from, SessionInfo, SESSION_LIST_HEADER_READ_MAX_BYTES,
+    read_session_info_from, SessionHeader, SessionInfo, SESSION_LIST_HEADER_READ_MAX_BYTES,
 };
 
 /// The bounded header read's verdict for one roster file.
 enum HeaderGate {
     /// The complete first line is a valid `session` header: the fold fills
-    /// the row.
-    Header,
+    /// the row (unless a scope predicate already excludes it).
+    Header(Box<SessionHeader>),
     /// A parseable first record that is not the `session` header: TS marks
     /// the file invalid (`acc.invalid`) — skip it without the fold.
     NotAHeader,
@@ -48,21 +50,37 @@ fn bounded_header_gate(file: &mut fs::File) -> HeaderGate {
     }
     // A parseable first record that is not the `session` header marks the
     // file invalid (TS `acc.invalid`): the gate skips it without the fold.
-    if parse_session_header_line(text).is_some() {
-        HeaderGate::Header
+    if let Some(header) = parse_session_header_line(text) {
+        HeaderGate::Header(Box::new(header))
     } else {
         HeaderGate::NotAHeader
     }
 }
 
-/// One file's roster row: `None` when the file produces none. One open serves
-/// the gate and the fold, pinning both to the same inode (a rename racing two
-/// handles could judge one file and fold another).
-fn roster_session_info(path: &Path) -> Option<SessionInfo> {
+/// One file's roster row, gated by an optional scope predicate: `None` when the
+/// file produces no row or fails `matches_scope`. One open serves the gate and
+/// the fold, pinning both to the same inode. Out-of-scope headers skip the full
+/// JSONL fold completely.
+fn roster_session_info_matching(
+    path: &Path,
+    mut matches_scope: impl FnMut(&str, Option<&GitContext>) -> bool,
+) -> Option<SessionInfo> {
     let mut file = fs::File::open(path).ok()?;
     match bounded_header_gate(&mut file) {
         HeaderGate::NotAHeader => None,
-        HeaderGate::Header | HeaderGate::Unjudged => backfilled_session_info(&mut file, path),
+        HeaderGate::Header(header) => {
+            if !matches_scope(&header.cwd, header.git.as_ref()) {
+                return None;
+            }
+            backfilled_session_info(&mut file, path)
+        }
+        HeaderGate::Unjudged => {
+            let info = backfilled_session_info(&mut file, path)?;
+            if !matches_scope(&info.cwd, info.git.as_ref()) {
+                return None;
+            }
+            Some(info)
+        }
     }
 }
 
@@ -197,13 +215,54 @@ pub fn list_sessions_with(
     let mut walked = 0;
     for (index, path) in files[..walk].iter().enumerate() {
         walked = index + 1;
-        if let Some(info) = roster_session_info(path) {
+        if let Some(info) = roster_session_info_matching(path, |_, _| true) {
             // `false` stops the scan: the consumer is gone, so the remaining
             // folds serve nobody — the scan returns the rows it has.
             if !on_row(index, walk, &info) {
                 break;
             }
             infos.push(info);
+        }
+    }
+    let remaining = files.len() - walked;
+    let next_cursor = (remaining > 0).then(|| {
+        let cursor = format!("snapshot:{snapshot_id}:{}", start + walked);
+        retain_snapshot(snapshot_id, session_dir, Arc::clone(&snapshot));
+        cursor
+    });
+    SessionPage {
+        infos,
+        remaining,
+        next_cursor,
+    }
+}
+
+/// Scoped variant of [`list_sessions_with`]: skips folding out-of-scope headers
+/// and counts `limit` against in-scope rows so pagination never returns empty
+/// pages while older in-scope sessions exist.
+pub fn list_sessions_filtered(
+    session_dir: &Path,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+    mut matches_scope: impl FnMut(&str, Option<&GitContext>) -> bool,
+    mut on_row: impl FnMut(usize, usize, &SessionInfo) -> bool,
+) -> SessionPage {
+    let (snapshot_id, snapshot, start) = snapshot_files(session_dir, cursor);
+    let files = &snapshot[start..];
+    let max_matches = limit.map(|l| l.max(1));
+    let total = files.len();
+    let mut infos = Vec::new();
+    let mut walked = 0;
+    for (index, path) in files.iter().enumerate() {
+        walked = index + 1;
+        if let Some(info) = roster_session_info_matching(path, &mut matches_scope) {
+            if !on_row(index, total, &info) {
+                break;
+            }
+            infos.push(info);
+            if max_matches.is_some_and(|cap| infos.len() >= cap) {
+                break;
+            }
         }
     }
     let remaining = files.len() - walked;

@@ -155,7 +155,14 @@ pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
                 let (anchor, notice) = continue_view.map_or((None, None), |view| {
                     (Some(view.session_id), Some(view.notice))
                 });
-                run_agents_view_flow(tui_options, anchor, notice, None).await
+                run_agents_view_flow(
+                    tui_options,
+                    options.config.agent_dir.clone(),
+                    anchor,
+                    notice,
+                    None,
+                )
+                .await
             } else {
                 let outcome =
                     pa_tui::interactive::run_interactive(tui_options.clone(), UiMode::Terminal)
@@ -171,7 +178,14 @@ pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
                     ..tui_options
                 };
                 let entry = (base.clone(), outcome);
-                run_agents_view_flow(base, None, None, Some(entry)).await
+                run_agents_view_flow(
+                    base,
+                    options.config.agent_dir.clone(),
+                    None,
+                    None,
+                    Some(entry),
+                )
+                .await
             }
         };
         let result = run.await;
@@ -241,11 +255,13 @@ fn print_resume_hint(hint: Option<&str>) {
 /// it reopens the requesting session's origin page when the request carried one.
 async fn run_agents_view_flow(
     mut base: InteractiveOptions,
+    agent_dir: PathBuf,
     anchor: Option<String>,
     notice: Option<String>,
     entry: Option<(InteractiveOptions, InteractiveOutcome)>,
 ) -> Result<()> {
     let mut anchor = anchor;
+    let mut session_scope: Option<pa_types::session_scope::SessionScopeLadder> = None;
     // Every view run reuses the roster connection (a chat run hands it
     // back), so a switch back from a chat skips the handshake.
     let mut roster_link: Option<pa_tui::agents_view::AgentsViewLink> = None;
@@ -361,6 +377,18 @@ async fn run_agents_view_flow(
             client_settings: base.client_settings.clone(),
             // The base a saved reply's resume derives from.
             create_config: base.create_config(),
+            session_scope: Some(
+                session_scope
+                    .get_or_insert_with(|| {
+                        let settings =
+                            pa_core::settings::SettingsManager::create(&base.cwd, &agent_dir);
+                        pa_core::session::scope::resolve_scope_ladder(
+                            &base.cwd,
+                            settings.get_session_scope(),
+                        )
+                    })
+                    .clone(),
+            ),
         };
         let view_run = pa_tui::agents_view::run_agents_view(
             view_options,
@@ -401,6 +429,7 @@ async fn run_agents_view_flow(
         selected_key = view.selected_key.clone();
         status_message = view.status_message.clone();
         incident_notice_state = Some(view.incident_notice_state);
+        session_scope = view.session_scope;
         query = if scope_frame_popped { None } else { view.query };
         let mut session_options = base.clone();
         session_options.session = selection;
@@ -715,12 +744,35 @@ fn continue_recent_view(
         .clone()
         .unwrap_or_else(|| options.config.agent_dir.join("sessions"));
     let cwd = options.config.cwd.clone();
-    let path = pa_core::session::discovery::find_most_recent_session_for_cwd(&session_dir, &cwd)?;
+    let settings = pa_core::settings::SettingsManager::create(&cwd, &options.config.agent_dir);
+    let active_scope = settings.get_session_scope().and_then(|configured| {
+        let ladder = pa_core::session::scope::resolve_scope_ladder(&cwd, Some(configured));
+        let active = ladder.active().clone();
+        (!active.is_all()).then_some(active)
+    });
+    let path = match active_scope.as_ref() {
+        Some(filter) => {
+            let matcher = pa_core::session::scope::SessionScopeMatcher::from_filter(filter.clone());
+            pa_core::session::discovery::find_most_recent_session_for_scope(&session_dir, &matcher)?
+        }
+        None => pa_core::session::discovery::find_most_recent_session_for_cwd(&session_dir, &cwd)?,
+    };
     let header = pa_core::session::manager::read_session_header(&path)?;
+    let target = match active_scope.as_ref() {
+        Some(filter)
+            if !matches!(
+                filter,
+                pa_types::session_scope::SessionScopeFilter::Dir { .. }
+            ) =>
+        {
+            format!("scope [{}]", filter.badge_label())
+        }
+        _ => "this directory".to_string(),
+    };
     Some(ContinueRecentView {
         session_id: header.id.clone(),
         notice: format!(
-            "Most recent session for this directory: {} — Enter continues it, or pick another session.",
+            "Most recent session for {target}: {} — Enter continues it, or pick another session.",
             header.id
         ),
     })

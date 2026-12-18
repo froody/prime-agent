@@ -400,6 +400,14 @@ pub const APP_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
         def!(&["ctrl+g"], "Toggle searching session message text", scope "agents"),
     ),
     (
+        "app.agents.cycleScope",
+        def!(
+            &["ctrl+s"],
+            "Cycle session directory/repository scope",
+            scope "agents"
+        ),
+    ),
+    (
         "app.agents.expand",
         def!(
             &["alt+right"],

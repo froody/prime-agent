@@ -363,6 +363,7 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
     let view_plan = AgentsHeadlessPlan {
         steps: vec![

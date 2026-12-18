@@ -612,6 +612,7 @@ async fn subagent_session_stays_a_distinct_store_entry() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
     let plan = pa_tui::agents_view::AgentsHeadlessPlan {
         steps: vec![

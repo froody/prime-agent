@@ -205,14 +205,15 @@ impl Supervisor {
                 ))];
             }
         };
-        let scope_current = scope.as_str() == Some("current");
+        let scope_filter =
+            pa_types::session_scope::SessionScopeFilter::from_wire_value(scope, &cwd);
         // The catalog streams WHILE the scan runs: the frames ride the SAME channel the final
         // response travels, so the stream stays ordered; the fold runs on the blocking pool,
         // so a grown store never head-of-lines a runtime worker.
         let stream_rows = stream.clone();
         let scan_command_id = command_id.to_string();
         let scan_active_session_id = active_session_id.clone();
-        let scan_cwd = cwd.clone();
+        let scan_scope_filter = scope_filter.clone();
         let agent_dir = self.options.agent_dir.clone();
         let cursor = cursor.clone();
         let limit = limit.map(|limit| limit as usize);
@@ -227,12 +228,8 @@ impl Supervisor {
             let mut factory_specs = std::collections::HashMap::new();
             let mut file_total = 0usize;
             let mut moved = Vec::new();
-            let page = list_sessions_with(&dir, cursor.as_deref(), limit, |index, total, info| {
+            let on_row = |index: usize, total: usize, info: &crate::session_store::SessionInfo| {
                 file_total = total;
-                if scope_current && info.cwd != scan_cwd {
-                    // The row is out of scope, but the scan itself goes on.
-                    return true;
-                }
                 if factory_lane {
                     count_factory_specs(info, &mut factory_specs);
                 }
@@ -281,7 +278,26 @@ impl Supervisor {
                         Err(mpsc::error::TrySendError::Closed(_)) => break false,
                     }
                 }
-            });
+            };
+            let page = if scan_scope_filter.is_all() {
+                list_sessions_with(&dir, cursor.as_deref(), limit, on_row)
+            } else {
+                let mut dir_cache = std::collections::HashMap::new();
+                crate::session_scan::list_sessions_filtered(
+                    &dir,
+                    cursor.as_deref(),
+                    limit,
+                    |row_cwd, row_git| {
+                        crate::session_content_search::matches_scope_with_legacy_cache(
+                            &scan_scope_filter,
+                            row_cwd,
+                            row_git,
+                            &mut dir_cache,
+                        )
+                    },
+                    on_row,
+                )
+            };
             (
                 page,
                 file_total,
@@ -314,14 +330,9 @@ impl Supervisor {
             remaining,
             next_cursor,
         } = page;
-        // The current-cwd scope keeps only the session's own rows in the terminal
-        // array: the response is the authoritative catalog.
-        if scope_current {
-            infos.retain(|info| info.cwd == cwd);
-        }
         // The saved catalog scan never visits session-artifacts, where RLM children
         // persist: merge the passive ledger walk so a passivated descendant stays
-        // catalog-visible.
+        // catalog-visible under every in-scope root.
         let mut roots: Vec<crate::rlm_roster::RosterWalkRoot> = infos
             .iter()
             .map(|info| crate::rlm_roster::RosterWalkRoot {
@@ -329,13 +340,42 @@ impl Supervisor {
                 active_session_id: None,
             })
             .collect();
+        let mut resident_dir_cache = std::collections::HashMap::new();
         for resident in self.registry.list().await {
             let descriptor = resident.descriptor.lock().await;
             if let Some(session_file) = &descriptor.session_file {
-                roots.push(crate::rlm_roster::RosterWalkRoot {
-                    session_file: crate::lease::canonical_session_path(Path::new(session_file)),
-                    active_session_id: Some(descriptor.root_active_session_id.clone()),
-                });
+                let resident_path = crate::lease::canonical_session_path(Path::new(session_file));
+                let include_resident = if scope_filter.is_all() {
+                    true
+                } else if let Some(header) =
+                    crate::session_store::read_session_header(&resident_path)
+                {
+                    crate::session_content_search::matches_scope_with_legacy_cache(
+                        &scope_filter,
+                        &header.cwd,
+                        header.git.as_ref(),
+                        &mut resident_dir_cache,
+                    )
+                } else {
+                    let resident_cwd = descriptor
+                        .create_command
+                        .rest
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    crate::session_content_search::matches_scope_with_legacy_cache(
+                        &scope_filter,
+                        resident_cwd,
+                        None,
+                        &mut resident_dir_cache,
+                    )
+                };
+                if include_resident {
+                    roots.push(crate::rlm_roster::RosterWalkRoot {
+                        session_file: resident_path,
+                        active_session_id: Some(descriptor.root_active_session_id.clone()),
+                    });
+                }
             }
         }
         let ledger = match self.rlm_spawn_ledger_for(session_dir.as_deref()).await {
@@ -365,10 +405,11 @@ impl Supervisor {
         };
         // The passive ledger children stream too (items only, no progress - the
         // saved phase above owns the progress counts).
+        // Passive descendants of an in-scope root always stay attached so
+        // subagent trees never break when a child ran in a different cwd.
         let mut merged: Vec<_> = passive
             .iter()
             .map(crate::rlm_roster::passive_child_info)
-            .filter(|info| !scope_current || info.cwd == cwd)
             .collect();
         if factory_lane {
             match stored_factory_specs(merged.clone()).await {
@@ -1097,6 +1138,11 @@ pub(super) fn saved_session_summary(
             object.insert("thinkingLevel".to_string(), json!(level));
         }
     }
+    if let Some(git) = &info.git {
+        if let Some(object) = row.as_object_mut() {
+            object.insert("git".to_string(), json!(git));
+        }
+    }
     // The usage ledger's own and total spend (total = own + every descendant's).
     if let Some(object) = row.as_object_mut() {
         usage.stamp(object, &info.path);
@@ -1194,6 +1240,9 @@ pub(super) fn saved_session_row(
     // live summaries that lack one.
     if let Some(level) = &info.thinking_level {
         object.insert("thinkingLevel".to_string(), json!(level));
+    }
+    if let Some(git) = &info.git {
+        object.insert("git".to_string(), json!(git));
     }
     // Persistent `bash()` shells outlive the session's kernel: an inactive row still
     // shows the live ones (kernel activity row shape). Its stored factory specs are

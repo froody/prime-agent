@@ -159,7 +159,7 @@ fn rename_key_composes_edits_and_dispatches() {
         rendered.join("\n")
     );
     assert_eq!(
-        flat(&mode.render_hints(120, None)),
+        flat_hints(&mode.render_hints(120, None)),
         "Enter save   Esc/Ctrl+C cancel"
     );
     mode.handle_key("ctrl+u");
@@ -268,7 +268,7 @@ fn exit_hint_renders_the_effective_app_clear_key() {
     mode.handle_key("ctrl+q");
     assert!(mode.exit_armed);
     assert_eq!(
-        flat(&mode.render_hints(120, None)),
+        flat_hints(&mode.render_hints(120, None)),
         "Press Ctrl+Q again to exit"
     );
     mode.exit_armed = false;

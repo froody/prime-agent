@@ -56,6 +56,7 @@ fn mode_with_row(title: &str, model: &str) -> (AgentsViewMode, usize) {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     let row = |title: &str| AgentsViewRow {
         section: Section::Idle,
@@ -81,6 +82,10 @@ fn mode_with_row(title: &str, model: &str) -> (AgentsViewMode, usize) {
 
 fn flat(line: &Line) -> String {
     line.iter().map(|s| s.content.as_str()).collect()
+}
+
+fn flat_hints(lines: &[Line]) -> String {
+    lines.iter().map(flat).collect::<Vec<_>>().join("\n")
 }
 
 /// One SGR left report: a press, a press with the motion bit (a drag), or a release.
@@ -169,6 +174,7 @@ fn mode_with_parent_and_child() -> AgentsViewMode {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     mode.roster = vec![
         roster_entry("p", "idle", &parent_summary("p")),
@@ -202,6 +208,7 @@ fn mode_with_anchor(anchor: Option<&str>, roster: Vec<serde_json::Value>) -> Age
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     mode.roster = roster;
     mode.rebuild_rows();
@@ -230,6 +237,7 @@ fn mode_with_origin(origin: Option<&str>, roster: Vec<serde_json::Value>) -> Age
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     mode.roster = roster;
     mode.rebuild_rows();
@@ -265,6 +273,7 @@ fn scoped_mode(anchor: Option<&str>, roster: Vec<serde_json::Value>) -> AgentsVi
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     mode.roster = roster;
     mode.rebuild_rows();
@@ -300,6 +309,7 @@ fn mode_with_user_bindings(bindings: &[(&str, &str)]) -> AgentsViewMode {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     mode.roster = vec![
         roster_entry("p", "idle", &parent_summary("p")),
@@ -331,6 +341,7 @@ fn fresh_mode(roster: Vec<serde_json::Value>) -> AgentsViewMode {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     mode.roster = roster;
     mode.rebuild_rows();
@@ -376,6 +387,7 @@ fn agents_view_loads_custom_theme_from_theme_context() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     assert_eq!(
         mode.theme.fg_style(crate::theme::ThemeColor::Accent).fg,
@@ -406,6 +418,7 @@ fn agents_view_surfaces_warning_for_unknown_theme_without_clobbering_status() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
 
     let mode = AgentsViewMode::new(base_options());
@@ -424,4 +437,147 @@ fn agents_view_surfaces_warning_for_unknown_theme_without_clobbering_status() {
     with_explicit.status_message = Some("explicit status".to_string());
     let mode = AgentsViewMode::new(with_explicit);
     assert_eq!(mode.status_text(), Some("explicit status"));
+}
+
+#[test]
+fn session_scope_filters_roster_keeps_subagents_and_cycles_via_keybinding() {
+    use pa_types::session_scope::{SessionScopeFilter, SessionScopeLadder};
+
+    let ladder = SessionScopeLadder {
+        rungs: vec![
+            SessionScopeFilter::Repo {
+                cwd: "/wt/polez-a".to_string(),
+                repo_id: Some("github.com/neara/polez".to_string()),
+                common_dir: None,
+            },
+            SessionScopeFilter::All,
+        ],
+        active_index: 0,
+    };
+    let mut mode = AgentsViewMode::new(AgentsViewOptions {
+        socket_path: PathBuf::from("/tmp/none.sock"),
+        cwd: PathBuf::from("/wt/polez-a"),
+        session_dir: None,
+        theme: "prime".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
+        theme_resolution: None,
+        version: "0.0.0".to_string(),
+        anchor_session_id: None,
+        origin_active_session_id: None,
+        scope: None,
+        query: None,
+        expanded_ancestors: Vec::new(),
+        selected_row_identity: None,
+        selected_key: None,
+        status_message: None,
+        keybindings: crate::keybindings::KeybindingsManager::new(),
+        show_hardware_cursor: false,
+        incident_notice_state: None,
+        client_settings: None,
+        create_config: serde_json::json!({}),
+        session_scope: Some(ladder),
+    });
+    mode.roster = vec![
+        serde_json::json!({
+            "id": "a-polez",
+            "status": "idle",
+            "summary": {
+                "id": "a-polez",
+                "sessionId": "s-polez",
+                "sessionFile": "/sessions/s-polez.jsonl",
+                "sessionName": "Polez root",
+                "lifecycle": "live",
+                "activity": "idle",
+                "isSessionActive": true,
+                "cwd": "/wt/polez-b",
+                "git": { "repoUrl": "git@github.com:neara/polez.git" },
+                "messageCount": 2,
+                "lastActivityAt": "2026-01-01T00:02:00.000Z"
+            }
+        }),
+        serde_json::json!({
+            "id": "a-child",
+            "status": "idle",
+            "summary": {
+                "id": "a-child",
+                "sessionId": "s-child",
+                "sessionFile": "/sessions/s-child.jsonl",
+                "parentSessionPath": "/sessions/s-polez.jsonl",
+                "rlmDepth": 1,
+                "runtimeKind": "subagent",
+                "sessionName": "Child in /tmp",
+                "lifecycle": "live",
+                "activity": "idle",
+                "isSessionActive": true,
+                "cwd": "/tmp",
+                "messageCount": 1,
+                "lastActivityAt": "2026-01-01T00:02:30.000Z"
+            }
+        }),
+        serde_json::json!({
+            "id": "a-other",
+            "status": "running",
+            "summary": {
+                "id": "a-other",
+                "sessionId": "s-other",
+                "sessionFile": "/sessions/s-other.jsonl",
+                "sessionName": "Other repo running",
+                "lifecycle": "live",
+                "activity": "streaming",
+                "isStreaming": true,
+                "isSessionActive": true,
+                "cwd": "/wt/other",
+                "git": { "repoUrl": "https://github.com/neara/other.git" },
+                "messageCount": 3,
+                "lastActivityAt": "2026-01-01T00:03:00.000Z"
+            }
+        }),
+    ];
+    mode.saved = vec![serde_json::json!({
+        "id": "saved-polez",
+        "path": "/sessions/saved-polez.jsonl",
+        "cwd": "/wt/polez-a",
+        "name": "Saved polez",
+        "messageCount": 1,
+        "created": "2026-01-01T00:00:00.000Z",
+        "modified": "2026-01-01T00:01:00.000Z"
+    })];
+    mode.saved_catalog_loaded = true;
+    mode.rebuild_rows();
+
+    assert_eq!(mode.running_elsewhere, 1);
+    let render_plain = |mode: &mut AgentsViewMode| -> String {
+        mode.render_frame(140, 30)
+            .0
+            .iter()
+            .map(flat)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let rendered = render_plain(&mut mode);
+    assert!(rendered.contains("[repo (polez)]"), "{rendered}");
+    assert!(rendered.contains("1 running elsewhere"), "{rendered}");
+    assert!(rendered.contains("1 subagent"), "{rendered}");
+    assert!(rendered.contains("Ctrl+S scope"), "{rendered}");
+    assert!(rendered.contains("Polez root"), "{rendered}");
+    assert!(rendered.contains("Saved polez"), "{rendered}");
+    assert!(!rendered.contains("Other repo running"), "{rendered}");
+
+    // Cycle scope via ctrl+s -> [all]: reveals other repo, clears saved catalog, arms refetch.
+    mode.handle_key("ctrl+s");
+    assert_eq!(mode.active_session_scope(), &SessionScopeFilter::All);
+    assert_eq!(mode.running_elsewhere, 0);
+    assert!(mode.saved.is_empty());
+    assert!(mode.take_saved_fetch_rearm());
+
+    let rendered_all = render_plain(&mut mode);
+    assert!(rendered_all.contains("[all]"), "{rendered_all}");
+    assert!(
+        !rendered_all.contains("running elsewhere"),
+        "{rendered_all}"
+    );
+    assert!(
+        rendered_all.contains("Other repo running"),
+        "{rendered_all}"
+    );
 }

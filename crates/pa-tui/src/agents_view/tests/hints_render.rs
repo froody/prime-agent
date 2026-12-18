@@ -1,5 +1,5 @@
-//! The hint bar: the effective bindings, the stop-or-delete slot riding
-//! the selected row, and the segments that drop.
+//! Hint-bar rendering tests for the agents view: effective keybinding labels, row-driven
+//! stop/delete labels, unbound-action omission, and search-time slot hiding.
 
 use super::*;
 
@@ -7,23 +7,18 @@ use super::*;
 fn hints_render_the_effective_bindings() {
     let mode = mode_with_parent_and_child();
     assert_eq!(
-        flat(&mode.render_hints(140, None)),
+        flat_hints(&mode.render_hints(140, None)),
         "\u{2191}/\u{2193} navigate   Enter/\u{2192} open   Ctrl+X stop   Space reply   Ctrl+N new   Ctrl+O details   Home/End first/last   Ctrl+R rename"
     );
     let mode = mode_with_user_bindings(&[("app.agents.new", "ctrl+t")]);
-    let hints = flat(&mode.render_hints(140, None));
+    let hints = flat_hints(&mode.render_hints(140, None));
     assert_eq!(
         hints,
         "\u{2191}/\u{2193} navigate   Enter/\u{2192} open   Ctrl+X stop   Space reply   Ctrl+T new   Ctrl+O details   Home/End first/last   Ctrl+R rename"
     );
     assert!(!hints.contains("Ctrl+N"), "the default new hint is gone");
-    // A narrow bar drops whole trailing slots.
-    assert_eq!(
-        flat(&mode_with_parent_and_child().render_hints(80, None)),
-        "\u{2191}/\u{2193} navigate   Enter/\u{2192} open   Ctrl+X stop   Space reply   Ctrl+N new"
-    );
     let mode = mode_with_user_bindings(&[("app.agents.delete", "ctrl+k")]);
-    let hints = flat(&mode.render_hints(200, None));
+    let hints = flat_hints(&mode.render_hints(200, None));
     assert!(hints.contains("Ctrl+K stop"), "{hints}");
     assert!(!hints.contains("Ctrl+X"), "{hints}");
 }
@@ -33,7 +28,7 @@ fn hints_render_the_effective_bindings() {
 #[test]
 fn hints_delete_slot_rides_the_selected_row() {
     let mode = mode_with_parent_and_child();
-    assert!(flat(&mode.render_hints(200, None)).contains("Ctrl+X stop"));
+    assert!(flat_hints(&mode.render_hints(200, None)).contains("Ctrl+X stop"));
     let mut mode = mode_with_anchor(None, Vec::new());
     mode.saved = vec![saved_catalog_row("/x/a.jsonl", "a", "a saved session")];
     mode.rebuild_rows();
@@ -43,7 +38,7 @@ fn hints_delete_slot_rides_the_selected_row() {
         .position(|row| row.identity.contains("a.jsonl"))
         .expect("the saved row");
     assert!(
-        flat(&mode.render_hints(200, None)).contains("Ctrl+X delete"),
+        flat_hints(&mode.render_hints(200, None)).contains("Ctrl+X delete"),
         "the saved-only row deletes"
     );
     let mut mode = mode_with_parent_and_child();
@@ -60,7 +55,7 @@ fn hints_delete_slot_rides_the_selected_row() {
         .position(|row| row.kind == RowKind::SubagentSummary)
         .expect("the summary row");
     assert!(
-        !flat(&mode.render_hints(200, None)).contains("Ctrl+X"),
+        !flat_hints(&mode.render_hints(200, None)).contains("Ctrl+X"),
         "the summary row carries no delete slot"
     );
     let mut cfg = crate::keybindings::KeybindingsConfig::new();
@@ -68,7 +63,7 @@ fn hints_delete_slot_rides_the_selected_row() {
     let mut mode = mode_with_parent_and_child();
     mode.keybindings = crate::keybindings::KeybindingsManager::with_user_bindings(cfg);
     assert!(
-        !flat(&mode.render_hints(200, None)).contains("Ctrl+X"),
+        !flat_hints(&mode.render_hints(200, None)).contains("Ctrl+X"),
         "an unbound delete never advertises"
     );
 }
@@ -84,7 +79,7 @@ fn hints_drop_segments_for_unbound_actions() {
     cfg.insert("app.agents.new".to_string(), Vec::new());
     let mut mode = mode_with_parent_and_child();
     mode.keybindings = crate::keybindings::KeybindingsManager::with_user_bindings(cfg);
-    let hints = flat(&mode.render_hints(200, None));
+    let hints = flat_hints(&mode.render_hints(200, None));
     assert!(!hints.contains("navigate"), "{hints}");
     assert!(hints.contains("Enter open"), "{hints}");
     assert!(!hints.contains("Enter/\u{2192}"), "{hints}");
@@ -96,7 +91,7 @@ fn hints_drop_segments_for_unbound_actions() {
     cfg.insert("app.agents.open".to_string(), Vec::new());
     let mut mode = mode_with_parent_and_child();
     mode.keybindings = crate::keybindings::KeybindingsManager::with_user_bindings(cfg);
-    let hints = flat(&mode.render_hints(200, None));
+    let hints = flat_hints(&mode.render_hints(200, None));
     assert!(!hints.contains(" open"), "{hints}");
     assert!(hints.contains("navigate"), "{hints}");
     let mut cfg = crate::keybindings::KeybindingsConfig::new();
@@ -104,7 +99,7 @@ fn hints_drop_segments_for_unbound_actions() {
     let mut mode = mode_with_parent_and_child();
     mode.keybindings = crate::keybindings::KeybindingsManager::with_user_bindings(cfg);
     mode.scope_active = true;
-    let hints = flat(&mode.render_hints(200, None));
+    let hints = flat_hints(&mode.render_hints(200, None));
     assert!(!hints.contains("parent"), "{hints}");
     let mut cfg = crate::keybindings::KeybindingsConfig::new();
     cfg.insert(
@@ -113,7 +108,7 @@ fn hints_drop_segments_for_unbound_actions() {
     );
     let mut mode = mode_with_parent_and_child();
     mode.keybindings = crate::keybindings::KeybindingsManager::with_user_bindings(cfg);
-    let hints = flat(&mode.render_hints(200, None));
+    let hints = flat_hints(&mode.render_hints(200, None));
     assert!(hints.contains("Ctrl+X/Ctrl+D stop"), "{hints}");
 }
 
@@ -123,7 +118,7 @@ fn hints_drop_segments_for_unbound_actions() {
 fn hints_drop_the_query_gated_actions_while_searching() {
     let mut mode = mode_with_parent_and_child();
     mode.query = "p".to_string();
-    let hints = flat(&mode.render_hints(200, None));
+    let hints = flat_hints(&mode.render_hints(200, None));
     assert!(
         !hints.contains("Ctrl+X"),
         "the delete slot drops during a search: {hints}"
@@ -131,12 +126,60 @@ fn hints_drop_the_query_gated_actions_while_searching() {
     let mut mode = mode_with_parent_and_child();
     mode.scope_active = true;
     mode.query = "p".to_string();
-    let hints = flat(&mode.render_hints(200, None));
+    let hints = flat_hints(&mode.render_hints(200, None));
     assert!(
         !hints.contains("parent"),
         "the parent slot drops during a search: {hints}"
     );
     mode.query.clear();
-    let hints = flat(&mode.render_hints(200, None));
+    let hints = flat_hints(&mode.render_hints(200, None));
     assert!(hints.contains("parent"), "{hints}");
+}
+
+#[test]
+fn hints_reflow_into_columns_without_cropping_when_single_row_overflows() {
+    use pa_types::session_scope::{SessionScopeFilter, SessionScopeLadder};
+
+    let mut mode = mode_with_parent_and_child();
+    mode.factory_supported = true;
+    mode.content_search.supported = true;
+    mode.session_scope_ladder = SessionScopeLadder {
+        rungs: vec![
+            SessionScopeFilter::Repo {
+                cwd: "/repo".to_string(),
+                repo_id: Some("github.com/org/repo".to_string()),
+                common_dir: None,
+            },
+            SessionScopeFilter::All,
+        ],
+        active_index: 0,
+    };
+
+    let three_col: Vec<String> = mode.render_hints(100, None).iter().map(flat).collect();
+    assert_eq!(
+        three_col,
+        vec![
+            "\u{2191}/\u{2193} navigate      Enter/\u{2192} open          Ctrl+X stop",
+            "Space reply       Ctrl+N new            Ctrl+G search messages",
+            "Ctrl+O details    Home/End first/last   Ctrl+R rename",
+            "Ctrl+F machines   Ctrl+S scope",
+        ]
+    );
+
+    let two_col: Vec<String> = mode.render_hints(55, None).iter().map(flat).collect();
+    assert_eq!(
+        two_col,
+        vec![
+            "\u{2191}/\u{2193} navigate     Enter/\u{2192} open",
+            "Ctrl+X stop      Space reply",
+            "Ctrl+N new       Ctrl+G search messages",
+            "Ctrl+O details   Home/End first/last",
+            "Ctrl+R rename    Ctrl+F machines",
+            "Ctrl+S scope",
+        ]
+    );
+
+    let single_row = mode.render_hints(200, None);
+    assert_eq!(single_row.len(), 1);
+    assert!(flat(&single_row[0]).contains("Ctrl+S scope"));
 }

@@ -38,10 +38,21 @@ impl AgentsViewMode {
             count_agents(Section::Idle),
             count_agents(Section::Inactive),
         );
-        let mut extra_metadata = vec![(
-            "agents".to_string(),
-            format!("{running} running, {idle} idle, {inactive} inactive"),
-        )];
+        let agents_value = if self.running_elsewhere > 0 {
+            format!(
+                "{running} running, {idle} idle, {inactive} inactive \u{b7} {} running elsewhere",
+                self.running_elsewhere
+            )
+        } else {
+            format!("{running} running, {idle} idle, {inactive} inactive")
+        };
+        let mut extra_metadata = vec![("agents".to_string(), agents_value)];
+        if !self.scope_active && self.session_scope_ladder.rungs.len() > 1 {
+            extra_metadata.push((
+                "scope".to_string(),
+                format!("[{}]", self.active_session_scope().badge_label()),
+            ));
+        }
         if let Some(root) = &self.scope_root {
             extra_metadata.push(("depth".to_string(), root.child_depth.to_string()));
         }
@@ -85,9 +96,10 @@ impl AgentsViewMode {
         let cursor = box_cursor.map(|(row, col)| (prompt_start + row, col));
         lines.push(vec![]);
 
-        // The notice panel takes its rows between the list and the hint line. A budget that
+        let base_hints = self.render_hints(width, None);
+        // The notice panel takes its rows between the list and the hint block. A budget that
         // cannot hold the borders and one content row falls back to the hint-line status.
-        let budget = height.saturating_sub(lines.len() + 1);
+        let budget = height.saturating_sub(lines.len() + base_hints.len());
         // The notice's borrow ends here (render_list below takes the mode mutably).
         let notice_panel = self
             .notice
@@ -103,6 +115,12 @@ impl AgentsViewMode {
             })
             .flatten()
             .map(str::to_string);
+        let hint_lines = if status_fallback.is_some() {
+            self.render_hints(width, status_fallback.as_deref())
+        } else {
+            base_hints
+        };
+        let hint_height = hint_lines.len();
         let notice_height = notice_panel.as_ref().map_or(0, Vec::len);
         // The catalog never truncates silently: while store files are still unfolded, the list
         // ends with their count.
@@ -120,18 +138,19 @@ impl AgentsViewMode {
                 width,
             )
         });
-        let list_rows = height
-            .saturating_sub(lines.len() + 1 + notice_height + usize::from(unloaded.is_some()));
+        let list_rows = height.saturating_sub(
+            lines.len() + hint_height + notice_height + usize::from(unloaded.is_some()),
+        );
         let list_frame_row = lines.len();
         lines.extend(self.render_list(width, list_rows, list_frame_row));
         lines.extend(unloaded);
         if let Some(panel) = notice_panel {
             lines.extend(panel);
         }
-        while lines.len() < height.saturating_sub(1) {
+        while lines.len() < height.saturating_sub(hint_height) {
             lines.push(vec![]);
         }
-        lines.push(self.render_hints(width, status_fallback.as_deref()));
+        lines.extend(hint_lines);
         while lines.len() > height {
             lines.pop();
         }
@@ -860,9 +879,9 @@ impl AgentsViewMode {
         lines
     }
 
-    /// The bottom hint/status line. `status_override` carries the
+    /// The bottom hint/status block. `status_override` carries the
     /// notice's first line when the degenerate pane skipped the panel.
-    pub(super) fn render_hints(&self, width: usize, status_override: Option<&str>) -> Line {
+    pub(super) fn render_hints(&self, width: usize, status_override: Option<&str>) -> Vec<Line> {
         let theme = &self.theme;
         // Every slot's effective binding label, hoisted so the branches and the bar slots share
         // one definition.
@@ -878,7 +897,10 @@ impl AgentsViewMode {
                 || "Press again to exit".to_string(),
                 |key| format!("Press {key} again to exit"),
             );
-            return truncate_line(&vec![theme.fg(ThemeColor::Muted, hint)], width);
+            return vec![truncate_line(
+                &vec![theme.fg(ThemeColor::Muted, hint)],
+                width,
+            )];
         }
         // The armed stop-or-delete confirm, keyed by the armed row's CURRENT live work (a row
         // that settles between the presses shows the word the confirm now carries).
@@ -893,17 +915,24 @@ impl AgentsViewMode {
                 || format!("Press again to {word}"),
                 |key| format!("Press {key} again to {word}"),
             );
-            return truncate_line(&vec![theme.fg(ThemeColor::Muted, hint)], width);
+            return vec![truncate_line(
+                &vec![theme.fg(ThemeColor::Muted, hint)],
+                width,
+            )];
         }
         // The status renders in its own tone. `truncate_text` keeps the style:
         // `truncate_line` re-wraps plain text and would strip the span — the tone
         // is the row's whole point (deliberate divergence).
         if let Some(status) = self.status.as_ref() {
-            return vec![theme.fg(status.tone().color(), truncate_text(status.text(), width))];
+            return vec![vec![
+                theme.fg(status.tone().color(), truncate_text(status.text(), width))
+            ]];
         }
         // The notice fallback (the degenerate pane's refusal line) stays Error.
         if let Some(status) = status_override {
-            return vec![theme.fg(ThemeColor::Error, truncate_text(status, width))];
+            return vec![vec![
+                theme.fg(ThemeColor::Error, truncate_text(status, width))
+            ]];
         }
         // The reply composer's hints: the confirm key's word by the target's CURRENT
         // state (steer while it streams, send live, resume & send saved), the queue
@@ -941,7 +970,10 @@ impl AgentsViewMode {
                 self.keybindings.key_text("tui.select.cancel")
             ));
             let hint = hints.join("   ");
-            return truncate_line(&vec![theme.fg(ThemeColor::Muted, hint)], width);
+            return vec![truncate_line(
+                &vec![theme.fg(ThemeColor::Muted, hint)],
+                width,
+            )];
         }
         // The rename composer's hint: save/cancel over the confirm/cancel bindings' every key.
         if let Composer::Rename(_) = &self.composer {
@@ -950,7 +982,10 @@ impl AgentsViewMode {
                 self.keybindings.key_text("tui.select.confirm"),
                 self.keybindings.key_text("tui.select.cancel")
             );
-            return truncate_line(&vec![theme.fg(ThemeColor::Muted, hint)], width);
+            return vec![truncate_line(
+                &vec![theme.fg(ThemeColor::Muted, hint)],
+                width,
+            )];
         }
         // Every hint slot renders the effective binding, so a user override moves the hint with
         // the handler.
@@ -1033,20 +1068,50 @@ impl AgentsViewMode {
         if let Some(back) = first("app.agents.back").filter(|_| !searching && self.scope_active) {
             segments.push(format!("{back} parent"));
         }
-        // A narrow bar drops whole trailing slots, never half a slot.
-        let mut hints = String::new();
-        for segment in segments {
-            let next = if hints.is_empty() {
-                segment
-            } else {
-                format!("{hints}   {segment}")
-            };
-            if !hints.is_empty() && str_width(&next) > width {
-                break;
-            }
-            hints = next;
+        if let Some(keys) = first("app.agents.cycleScope")
+            .filter(|_| !self.scope_active && self.session_scope_ladder.rungs.len() > 1)
+        {
+            segments.push(format!("{keys} scope"));
         }
-        truncate_line(&vec![theme.fg(ThemeColor::Muted, hints)], width)
+        if segments.is_empty() {
+            return vec![Vec::new()];
+        }
+        let gap = 3;
+        let single_width = segments.iter().map(|s| str_width(s)).sum::<usize>()
+            + gap * segments.len().saturating_sub(1);
+        if single_width <= width {
+            return vec![vec![theme.fg(ThemeColor::Muted, segments.join("   "))]];
+        }
+        let max_cols = 3usize.min(segments.len());
+        let (cols, col_widths) = (1..=max_cols)
+            .rev()
+            .find_map(|cols| {
+                let mut widths = vec![0usize; cols];
+                for (index, segment) in segments.iter().enumerate() {
+                    let col = index % cols;
+                    widths[col] = widths[col].max(str_width(segment));
+                }
+                let total = widths.iter().sum::<usize>() + gap * (cols - 1);
+                (total <= width || cols == 1).then_some((cols, widths))
+            })
+            .expect("cols == 1 always succeeds");
+        segments
+            .chunks(cols)
+            .map(|row| {
+                let mut text = String::new();
+                for (col, segment) in row.iter().enumerate() {
+                    if col > 0 {
+                        text.push_str("   ");
+                    }
+                    text.push_str(segment);
+                    if col + 1 < row.len() {
+                        let pad = col_widths[col].saturating_sub(str_width(segment));
+                        text.push_str(&" ".repeat(pad));
+                    }
+                }
+                vec![theme.fg(ThemeColor::Muted, truncate_text(&text, width))]
+            })
+            .collect()
     }
 }
 

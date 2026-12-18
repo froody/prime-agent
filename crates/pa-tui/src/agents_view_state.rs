@@ -320,6 +320,7 @@ pub fn summary_for_record(record: &UnifiedRecord) -> Value {
             // The saved catalog row carries the persisted thinking level: it fills the same gap
             // the model does, so a row that lost its level keeps rendering "model:level".
             enrich(&mut merged, "thinkingLevel", saved);
+            enrich(&mut merged, "git", saved);
         }
         merged
     } else {
@@ -353,6 +354,7 @@ pub fn summary_for_record(record: &UnifiedRecord) -> Value {
             "firstMessage": saved.get("firstMessage").cloned().unwrap_or(Value::Null),
             "model": json_model(saved.get("model").unwrap_or(&Value::Null)),
             "thinkingLevel": saved.get("thinkingLevel").cloned().unwrap_or(Value::Null),
+            "git": saved.get("git").cloned().unwrap_or(Value::Null),
         });
         // A saved row without a persisted level stays key-absent, like the
         // daemon's saved-session summary rows.
@@ -493,6 +495,97 @@ pub fn filter_unified_sessions(
     retain_hits_with_ancestors(records, |record| {
         score_search(&record_search_text(record), query)
     })
+}
+
+/// Filter reconciled records by the active [`SessionScopeFilter`], keeping
+/// every descendant attached to an in-scope root. Pure saved rows (`daemon: None`)
+/// were already filtered server-side by the daemon (including legacy header
+/// probing) and pass through directly; live roots are evaluated client-side,
+/// and out-of-scope `Section::Running` roots are counted in the returned
+/// `running_elsewhere` total.
+#[must_use]
+pub(crate) fn filter_by_session_scope(
+    records: &[UnifiedRecord],
+    filter: &pa_types::session_scope::SessionScopeFilter,
+) -> (Vec<UnifiedRecord>, usize) {
+    if filter.is_all() {
+        return (records.to_vec(), 0);
+    }
+    let by_alias: HashMap<&str, usize> = records
+        .iter()
+        .enumerate()
+        .flat_map(|(index, record)| {
+            record
+                .aliases
+                .iter()
+                .map(move |alias| (alias.as_str(), index))
+        })
+        .collect();
+    let find_root = |start: usize| -> usize {
+        let mut current = start;
+        let mut steps = 0usize;
+        while steps < records.len() {
+            let Some(parent) = parent_keys(&records[current])
+                .iter()
+                .find_map(|key| by_alias.get(key.as_str()))
+                .copied()
+            else {
+                break;
+            };
+            if parent == current {
+                break;
+            }
+            current = parent;
+            steps += 1;
+        }
+        current
+    };
+    let roots: Vec<usize> = (0..records.len()).map(find_root).collect();
+    let mut root_in_scope: HashMap<usize, bool> = HashMap::new();
+    let mut running_elsewhere = 0usize;
+    for (index, &root_idx) in roots.iter().enumerate() {
+        if index != root_idx {
+            continue;
+        }
+        let record = &records[root_idx];
+        let matched = if record.daemon.is_none() {
+            // Pure saved row was already filtered server-side for this scope.
+            true
+        } else {
+            let cwd = record
+                .daemon
+                .as_ref()
+                .and_then(|v| get_str(v, "cwd"))
+                .or_else(|| record.saved.as_ref().and_then(|v| get_str(v, "cwd")))
+                .unwrap_or_default();
+            let git_val = record
+                .daemon
+                .as_ref()
+                .and_then(|v| v.get("git"))
+                .filter(|v| !v.is_null())
+                .or_else(|| {
+                    record
+                        .saved
+                        .as_ref()
+                        .and_then(|v| v.get("git"))
+                        .filter(|v| !v.is_null())
+                });
+            let git: Option<pa_types::session::GitContext> =
+                git_val.and_then(|v| serde_json::from_value(v.clone()).ok());
+            filter.matches(cwd, git.as_ref())
+        };
+        if !matched && record.section == Section::Running {
+            running_elsewhere += 1;
+        }
+        root_in_scope.insert(root_idx, matched);
+    }
+    let kept = records
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *root_in_scope.get(&roots[*index]).unwrap_or(&false))
+        .map(|(_, record)| record.clone())
+        .collect();
+    (kept, running_elsewhere)
 }
 
 /// Keep the records whose durable session id is in `session_ids` (a message-text search's hits)

@@ -181,6 +181,7 @@ async fn entry_anchor_selects_the_left_session() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
     let plan = AgentsHeadlessPlan {
         steps: vec![
@@ -269,6 +270,7 @@ async fn continue_recent_view_preselects_the_candidate_and_renders_the_notice() 
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
     let plan = AgentsHeadlessPlan {
         steps: vec![
@@ -342,6 +344,7 @@ async fn rename_saved_session_renames_the_row_and_the_file() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
     let plan = AgentsHeadlessPlan {
         steps: vec![

@@ -324,6 +324,7 @@ fn view_options(socket: &Path, session_dir: &Path) -> AgentsViewOptions {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     }
 }
 

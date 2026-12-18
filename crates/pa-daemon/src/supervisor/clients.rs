@@ -1224,16 +1224,24 @@ impl Supervisor {
                 (vec![line], false)
             }
             DaemonCommand::SearchSessionContent {
-                session_dir, query, ..
+                session_dir,
+                query,
+                scope,
+                ..
             } => {
                 let dir = match session_dir.as_deref() {
                     Some(dir) => crate::paths::expand_tilde(dir),
                     None => crate::paths::sessions_dir(&self.options.agent_dir),
                 };
                 let query = query.clone();
+                let scope = scope.clone();
                 let response = match dir {
                     Ok(dir) => match tokio::task::spawn_blocking(move || {
-                        crate::session_content_search::search_session_content(&dir, &query)
+                        crate::session_content_search::search_session_content(
+                            &dir,
+                            &query,
+                            scope.as_ref(),
+                        )
                     })
                     .await
                     {

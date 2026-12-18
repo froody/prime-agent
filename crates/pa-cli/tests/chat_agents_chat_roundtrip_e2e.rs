@@ -260,6 +260,7 @@ async fn the_roundtrip_reentry_renders_the_same_transcript() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
     let view_run = pa_tui::agents_view::run_agents_view(
         view_options,
@@ -422,6 +423,7 @@ async fn a_post_turn_sojourn_reentry_still_serves_the_held_packs() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
     let view_run = pa_tui::agents_view::run_agents_view(
         view_options,

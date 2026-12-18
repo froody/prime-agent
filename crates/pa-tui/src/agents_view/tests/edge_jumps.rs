@@ -67,7 +67,7 @@ fn edge_jump_keys_can_be_rebound() {
     mode.handle_key("ctrl+j");
     assert_eq!(mode.selected, 0, "the override jumps");
     assert!(
-        flat(&mode.render_hints(120, None)).contains("Ctrl+J/End first/last"),
+        flat_hints(&mode.render_hints(120, None)).contains("Ctrl+J/End first/last"),
         "the jump hint renders the override"
     );
 }

@@ -150,6 +150,7 @@ fn legacy_read_session_info(path: &Path) -> Option<SessionInfo> {
         path: path.to_path_buf(),
         id: header.id,
         cwd: header.cwd,
+        git: header.git,
         name,
         state,
         model,

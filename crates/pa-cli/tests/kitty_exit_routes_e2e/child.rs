@@ -54,6 +54,7 @@ pub(super) fn child_run(route: &str, socket: PathBuf) {
                     incident_notice_state: None,
                     client_settings: None,
                     create_config: serde_json::json!({}),
+                    session_scope: None,
                 };
                 let view_run = run_agents_view(view_options, AgentsViewUiMode::Terminal, None)
                     .await
@@ -94,6 +95,7 @@ pub(super) fn child_run(route: &str, socket: PathBuf) {
                     incident_notice_state: None,
                     client_settings: None,
                     create_config: serde_json::json!({}),
+                    session_scope: None,
                 };
                 let view_run = run_agents_view(view_options, AgentsViewUiMode::Terminal, None)
                     .await

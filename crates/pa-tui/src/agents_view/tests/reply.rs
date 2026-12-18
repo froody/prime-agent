@@ -326,7 +326,7 @@ fn view_commands_route_and_reject() {
 fn the_reply_hints_follow_the_target_state() {
     let mode = armed_live();
     assert_eq!(
-        flat(&mode.render_hints(120, None)),
+        flat_hints(&mode.render_hints(120, None)),
         "Enter send   Esc/Ctrl+C cancel",
         "the live idle hint"
     );
@@ -335,7 +335,7 @@ fn the_reply_hints_follow_the_target_state() {
     streaming.rebuild_rows();
     streaming.handle_key("space");
     assert_eq!(
-        flat(&streaming.render_hints(120, None)),
+        flat_hints(&streaming.render_hints(120, None)),
         "Enter steer   Esc/Ctrl+C cancel"
     );
     let mut with_text = armed_live();
@@ -346,10 +346,10 @@ fn the_reply_hints_follow_the_target_state() {
         "Enter send   {}+Enter queue   Esc/Ctrl+C cancel",
         crate::keybindings::host_alt_label()
     );
-    assert_eq!(flat(&with_text.render_hints(120, None)), follow_up);
+    assert_eq!(flat_hints(&with_text.render_hints(120, None)), follow_up);
     let saved = armed_saved();
     assert_eq!(
-        flat(&saved.render_hints(120, None)),
+        flat_hints(&saved.render_hints(120, None)),
         "Enter resume & send   Esc/Ctrl+C cancel"
     );
 }

@@ -26,6 +26,7 @@ fn mode_with_notice(notice: &str) -> AgentsViewMode {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     mode.rebuild_rows();
     mode
@@ -111,19 +112,13 @@ fn the_status_line_carries_its_tone() {
     );
     // The rendered row paints in the tone's color, not a fixed error color.
     mode.set_status("Renaming agent...");
-    let span = mode
-        .render_hints(120, None)
-        .last()
-        .expect("the status span")
-        .clone();
+    let hints = mode.render_hints(120, None);
+    let span = hints[0].last().expect("the status span").clone();
     assert_eq!(span.content, "Renaming agent...");
     assert_eq!(span.style, mode.theme.fg_style(StatusTone::Muted.color()));
     mode.set_status_tone("Saved sessions unavailable: gone", StatusTone::Error);
-    let span = mode
-        .render_hints(120, None)
-        .last()
-        .expect("the status span")
-        .clone();
+    let hints = mode.render_hints(120, None);
+    let span = hints[0].last().expect("the status span").clone();
     assert_eq!(span.style, mode.theme.fg_style(StatusTone::Error.color()));
 }
 

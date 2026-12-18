@@ -135,6 +135,7 @@ fn mode_with_mixed_children() -> AgentsViewMode {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     mode.roster = vec![
         roster_entry("p", "idle", &parent_summary("p")),

@@ -93,6 +93,7 @@ fn kitty_child_mode() {
                 incident_notice_state: None,
                 client_settings: None,
                 create_config: serde_json::json!({}),
+                session_scope: None,
             };
             let view_run = pa_tui::agents_view::run_agents_view(
                 view_options,

@@ -604,6 +604,7 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         session_file: store.map(|s| s.path.to_string_lossy().to_string()),
         session_name: store.and_then(|s| s.session_name().map(str::to_string)),
         cwd: core.cwd.clone(),
+        git: store.and_then(|s| s.header.git.clone()),
         thinking_level: Some(inputs.thinking_level),
         is_streaming: streaming,
         is_compacting: compacting,

@@ -59,7 +59,13 @@ impl AgentsViewMode {
                 preserved.push(session);
             }
         }
-        let filtered = filter_empty_sessions(working, &preserved);
+        let (scoped_working, running_elsewhere) = if scope_active {
+            (working.to_vec(), 0)
+        } else {
+            crate::agents_view_state::filter_by_session_scope(working, self.active_session_scope())
+        };
+        self.running_elsewhere = running_elsewhere;
+        let filtered = filter_empty_sessions(&scoped_working, &preserved);
         let filtered = if self.query.trim().is_empty() {
             filtered
         } else if self.content_search.enabled {
@@ -467,6 +473,30 @@ impl AgentsViewMode {
     /// Whether the loop must re-fetch the first saved-catalog page (one retry per terminal
     /// failure). A failed continuation's retry resumes its cursor through `next_saved_fetch`
     /// instead, so the pages already loaded stay.
+    pub(super) fn active_session_scope(&self) -> &pa_types::session_scope::SessionScopeFilter {
+        self.session_scope_ladder.active()
+    }
+
+    pub(super) fn cycle_session_scope(&mut self) {
+        if self.session_scope_ladder.rungs.len() <= 1 {
+            return;
+        }
+        self.session_scope_ladder.cycle();
+        self.saved.clear();
+        self.saved_stream.clear();
+        self.saved_more = None;
+        self.saved_catalog_loaded = false;
+        self.saved_page_requested = false;
+        self.saved_fetch_failed = false;
+        self.saved_query_rearm = true;
+        if self.content_search.enabled {
+            self.content_search.reset_for_scope();
+            self.content_search
+                .arm(self.query.trim(), tokio::time::Instant::now());
+        }
+        self.rebuild_rows();
+    }
+
     pub(super) fn take_saved_fetch_rearm(&mut self) -> bool {
         let rearm = std::mem::take(&mut self.saved_query_rearm);
         if rearm {
@@ -572,6 +602,12 @@ impl AgentsViewMode {
         // save it; the query and the selection stay.
         if self.keybindings.matches(key, "app.agents.detail") {
             self.cycle_detail_mode();
+            return;
+        }
+        // `app.agents.cycleScope` (default ctrl+s): step through the session
+        // directory/repository scope ladder and refetch the saved catalog.
+        if !self.scope_active && self.keybindings.matches(key, "app.agents.cycleScope") {
+            self.cycle_session_scope();
             return;
         }
         // `app.agents.rename` (default ctrl+r, empty editor only, before the delete arm):

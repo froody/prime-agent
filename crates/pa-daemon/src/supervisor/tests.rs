@@ -1000,6 +1000,137 @@ async fn a_saved_session_listing_skips_stored_factory_specs_while_the_factory_is
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Scoped `list_saved_sessions` skips out-of-scope rows and counts `limit`
+/// against in-scope matches so newer out-of-scope sessions never starve a page.
+#[tokio::test]
+async fn saved_session_listing_counts_limit_against_in_scope_rows() {
+    let root = std::env::temp_dir().join(format!("pa-saved-scope-{}", uuid::Uuid::new_v4()));
+    let sessions = root.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+
+    let write_scoped = |id: &str, cwd: &str, repo: &str, age_secs: u64| {
+        let path = sessions.join(format!("{id}.jsonl"));
+        let header = json!({
+            "type": "session",
+            "version": 3,
+            "id": id,
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "cwd": cwd,
+            "git": { "repoUrl": repo },
+        });
+        std::fs::write(
+            &path,
+            format!(
+                "{header}
+"
+            ),
+        )
+        .unwrap();
+        let ts = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        std::fs::File::options()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(ts)
+            .unwrap();
+    };
+    // 3 newer out-of-scope sessions, followed by 2 older in-scope sessions.
+    write_scoped(
+        "other-1",
+        "/wt/other",
+        "https://github.com/neara/other.git",
+        10,
+    );
+    write_scoped(
+        "other-2",
+        "/wt/other",
+        "https://github.com/neara/other.git",
+        20,
+    );
+    write_scoped(
+        "other-3",
+        "/wt/other",
+        "https://github.com/neara/other.git",
+        30,
+    );
+    write_scoped(
+        "polez-1",
+        "/wt/polez-a",
+        "https://github.com/neara/polez.git",
+        40,
+    );
+    write_scoped(
+        "polez-2",
+        "/wt/polez-b",
+        "git@github.com:neara/polez.git",
+        50,
+    );
+
+    let supervisor = Arc::new(
+        Supervisor::new(SupervisorOptions {
+            socket_path: root.join("daemon.sock"),
+            agent_dir: root.join("agent"),
+        })
+        .expect("supervisor"),
+    );
+    let scope = pa_types::session_scope::SessionScopeFilter::Repo {
+        cwd: "/wt/polez-c".to_string(),
+        repo_id: Some("github.com/neara/polez".to_string()),
+        common_dir: None,
+    };
+    let command = DaemonCommand::ListSavedSessions {
+        id: None,
+        active_session_id: None,
+        cwd: Some("/wt/polez-c".to_string()),
+        session_dir: Some(sessions.to_string_lossy().to_string()),
+        scope: scope.to_wire_value(),
+        limit: Some(1),
+        cursor: None,
+        rest: Map::new(),
+    };
+    let (stream, _frames) = mpsc::channel(64);
+    let lines = supervisor
+        .handle_saved_session_list(&command, "list-1", &stream)
+        .await;
+    let data = &lines[0]["data"];
+    let first_page: Vec<&str> = data["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(first_page, ["polez-1"]);
+    assert_eq!(
+        data["sessions"][0]["git"]["repoUrl"],
+        json!("https://github.com/neara/polez.git")
+    );
+    let next_cursor = data["nextCursor"].as_str().expect("second page cursor");
+
+    // Second page resumes after `polez-1` and returns `polez-2`.
+    let page2_cmd = DaemonCommand::ListSavedSessions {
+        id: None,
+        active_session_id: None,
+        cwd: Some("/wt/polez-c".to_string()),
+        session_dir: Some(sessions.to_string_lossy().to_string()),
+        scope: scope.to_wire_value(),
+        limit: Some(1),
+        cursor: Some(next_cursor.to_string()),
+        rest: Map::new(),
+    };
+    let lines2 = supervisor
+        .handle_saved_session_list(&page2_cmd, "list-2", &stream)
+        .await;
+    let second_page: Vec<&str> = lines2[0]["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(second_page, ["polez-2"]);
+    assert_eq!(lines2[0]["data"]["remaining"], json!(0));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn saved_session_rows_carry_the_persisted_thinking_level() {
     let ledger = test_usage_ledger();

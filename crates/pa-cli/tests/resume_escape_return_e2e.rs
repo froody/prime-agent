@@ -192,6 +192,7 @@ fn view_options(socket: &Path, session_dir: &Path, origin: Option<String>) -> Ag
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     }
 }
 

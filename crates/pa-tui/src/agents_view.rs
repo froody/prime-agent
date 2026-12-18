@@ -109,6 +109,10 @@ pub struct AgentsViewOptions {
     /// The settings store the row mode (`agentsViewDetail`) opens at and persists to; `None`
     /// opens concise and saves nothing.
     pub client_settings: Option<std::sync::Arc<dyn crate::client_settings::ClientSettings>>,
+    /// Optional directory/repository scope ladder for filtering the picker's
+    /// live roster, saved catalog, and full-text search; `None` defaults to
+    /// an `All`-only ladder.
+    pub session_scope: Option<pa_types::session_scope::SessionScopeLadder>,
 }
 
 /// The open action the run ended with (TS `AgentsViewRunResult`'s
@@ -197,6 +201,9 @@ pub struct AgentsViewOutcome {
     /// emits the `tui agents action` adoption events at the run's end.
     pub actions: Vec<&'static str>,
     pub incident_notice_state: crate::incident_notices::IncidentNoticeState,
+    /// The scope ladder state when the view exited (preserves user scope cycling
+    /// across chat <-> agents view handoffs).
+    pub session_scope: Option<pa_types::session_scope::SessionScopeLadder>,
 }
 
 /// The running-row icon frame cadence (TS `WORKING_ICON_INTERVAL_MS`).
@@ -223,6 +230,7 @@ struct SavedCatalog {
     sessions: Vec<Value>,
     loaded: bool,
     more: Option<SavedMore>,
+    scope: pa_types::session_scope::SessionScopeFilter,
 }
 
 /// The transient status hint while the entry anchor still waits on its row.
@@ -257,12 +265,14 @@ enum UiInput {
     /// The saved-catalog fetch landed: the Inactive section rebuilds from these rows. A
     /// `continued` fetch (one that resumed a cursor) adds its rows to the catalog.
     SavedLoaded {
+        request_id: String,
         sessions: Vec<Value>,
         more: Option<SavedMore>,
         continued: bool,
     },
     /// The saved-catalog fetch failed; the status line reports it.
     SavedFailed {
+        request_id: String,
         error: String,
     },
     /// One stop-or-delete dispatch landed: the status line reports the outcome in the
@@ -322,6 +332,7 @@ enum UiInput {
     /// One `search_session_content` scan for `query` landed: the matching session ids.
     ContentSearchLoaded {
         query: String,
+        scope: pa_types::session_scope::SessionScopeFilter,
         outcome: Result<Vec<String>, String>,
     },
 }
@@ -438,6 +449,10 @@ struct AgentsViewMode {
     /// Whether the scope root left the roster mid-run: reported on the outcome so the flow drops
     /// the scope.
     scope_dropped: bool,
+    /// Active directory/repository scope ladder and count of live `Running`
+    /// roots hidden outside the active scope.
+    session_scope_ladder: pa_types::session_scope::SessionScopeLadder,
+    running_elsewhere: usize,
     expanded_parents: std::collections::HashSet<String>,
     /// Session ids to expand on the next rebuild (consumed once).
     pending_ancestors: Option<Vec<String>>,
@@ -584,6 +599,10 @@ impl AgentsViewMode {
             .map_or(AgentsDetailMode::Concise, |settings| {
                 AgentsDetailMode::from_wire_name(&settings.agents_view_detail())
             });
+        let session_scope_ladder = options
+            .session_scope
+            .clone()
+            .unwrap_or_else(pa_types::session_scope::SessionScopeLadder::all_only);
         AgentsViewMode {
             options,
             theme,
@@ -608,6 +627,8 @@ impl AgentsViewMode {
             scope_root: None,
             scope_active: false,
             scope_dropped: false,
+            session_scope_ladder,
+            running_elsewhere: 0,
             expanded_parents: std::collections::HashSet::default(),
             pending_ancestors,
             selected_identity,
@@ -709,6 +730,7 @@ fn spawn_saved_catalog_fetch(
     ui_tx: mpsc::UnboundedSender<UiInput>,
     cwd: PathBuf,
     session_dir: Option<PathBuf>,
+    scope: pa_types::session_scope::SessionScopeFilter,
     cursor: Option<String>,
     limit: Option<u64>,
 ) -> String {
@@ -729,7 +751,7 @@ fn spawn_saved_catalog_fetch(
                     cwd: Some(cwd.to_string_lossy().to_string()),
                     session_dir: session_dir.map(|dir| dir.to_string_lossy().to_string()),
                     active_session_id: None,
-                    scope: Value::Null,
+                    scope: scope.to_wire_value(),
                     limit,
                     cursor: cursor.clone(),
                     rest: serde_json::Map::default(),
@@ -742,6 +764,7 @@ fn spawn_saved_catalog_fetch(
             Ok(response) if response.success => {
                 let data = response.data.unwrap_or_default();
                 UiInput::SavedLoaded {
+                    request_id,
                     sessions: data
                         .get("sessions")
                         .and_then(Value::as_array)
@@ -761,9 +784,11 @@ fn spawn_saved_catalog_fetch(
                 }
             }
             Ok(response) => UiInput::SavedFailed {
+                request_id,
                 error: response.error.unwrap_or_else(|| "unknown error".into()),
             },
             Err(error) => UiInput::SavedFailed {
+                request_id,
                 error: error.to_string(),
             },
         };
@@ -843,11 +868,13 @@ async fn run_agents_view_surface(
     mode.exit_guard = exit_guard.clone();
 
     mode.roster = roster;
-    // The flow's carried catalog paints on the FIRST frame (a loaded catalog means no fetch
-    // below).
-    mode.saved = saved.sessions;
-    mode.saved_catalog_loaded = saved.loaded;
-    mode.saved_more = saved.more;
+    // The flow's carried catalog paints on the FIRST frame only when it matches
+    // the active scope (a loaded catalog for the same scope skips the re-fetch).
+    if &saved.scope == mode.active_session_scope() {
+        mode.saved = saved.sessions;
+        mode.saved_catalog_loaded = saved.loaded;
+        mode.saved_more = saved.more;
+    }
     mode.session_activity = session_activity;
     mode.persistent_shells = persistent_shells;
     mode.content_search.supported = client.supports_server_capability(content_search::CAPABILITY);
@@ -897,6 +924,7 @@ async fn run_agents_view_surface(
             ui_tx.clone(),
             cwd.clone(),
             session_dir.clone(),
+            mode.active_session_scope().clone(),
             None,
             Some(SAVED_CATALOG_PAGE_FILES),
         )
@@ -1100,10 +1128,14 @@ async fn run_agents_view_surface(
                 }
                 // The saved-catalog scan landed: the Inactive section builds now.
                 UiInput::SavedLoaded {
+                    request_id,
                     sessions,
                     more,
                     continued,
                 } => {
+                    if catalog_request.as_deref() != Some(request_id.as_str()) {
+                        continue;
+                    }
                     // The final response is the authoritative array: a late frame must not upsert
                     // its un-enriched row over the catalog the response just settled.
                     mode.drop_saved_stream();
@@ -1125,7 +1157,10 @@ async fn run_agents_view_surface(
                     mode.rebuild_rows();
                     mode.finish_saved_page(more);
                 }
-                UiInput::SavedFailed { error } => {
+                UiInput::SavedFailed { request_id, error } => {
+                    if catalog_request.as_deref() != Some(request_id.as_str()) {
+                        continue;
+                    }
                     // The catalog settled on a terminal failure: the anchor's wait ends with it,
                     // the failure keeps the last good rows, and a late frame must not upsert.
                     mode.drop_saved_stream();
@@ -1189,8 +1224,12 @@ async fn run_agents_view_surface(
                         }
                     }
                 },
-                UiInput::ContentSearchLoaded { query, outcome } => {
-                    mode.apply_content_search(query, outcome);
+                UiInput::ContentSearchLoaded {
+                    query,
+                    scope,
+                    outcome,
+                } => {
+                    mode.apply_content_search(query, &scope, outcome);
                 }
                 UiInput::SessionActivityLoaded(reads) => {
                     mode.apply_session_activity(reads);
@@ -1363,7 +1402,13 @@ async fn run_agents_view_surface(
                         }
                     } => {
                         if let Some(query) = mode.content_search.take_due() {
-                            content_search::spawn_fetch(&client, ui_tx.clone(), session_dir.clone(), query);
+                            content_search::spawn_fetch(
+                                &client,
+                                ui_tx.clone(),
+                                session_dir.clone(),
+                                query,
+                                mode.active_session_scope().clone(),
+                            );
                         }
                     }
                     // The incident-notice poll's wake-up: the drain below the select
@@ -1411,6 +1456,7 @@ async fn run_agents_view_surface(
                 ui_tx.clone(),
                 cwd.clone(),
                 session_dir.clone(),
+                mode.active_session_scope().clone(),
                 None,
                 Some(SAVED_CATALOG_PAGE_FILES),
             ));
@@ -1429,6 +1475,7 @@ async fn run_agents_view_surface(
                     ui_tx.clone(),
                     cwd.clone(),
                     session_dir.clone(),
+                    mode.active_session_scope().clone(),
                     Some(cursor),
                     limit,
                 ));
@@ -1534,6 +1581,7 @@ async fn run_agents_view_surface(
                 sessions: mode.saved.clone(),
                 loaded: mode.saved_catalog_loaded,
                 more: mode.saved_more.clone(),
+                scope: mode.active_session_scope().clone(),
             },
             session_activity: std::mem::take(&mut mode.session_activity),
             persistent_shells: std::mem::take(&mut mode.persistent_shells),
@@ -1569,6 +1617,7 @@ async fn run_agents_view_surface(
             panel: opened.as_ref().and_then(|row| row.panel.clone()),
             actions: std::mem::take(&mut mode.actions),
             incident_notice_state: mode.incident_notice_state,
+            session_scope: Some(mode.session_scope_ladder),
         },
     })
 }

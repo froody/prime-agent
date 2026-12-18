@@ -194,6 +194,7 @@ fn view_options(socket: &Path, session_dir: &Path, config: serde_json::Value) ->
         incident_notice_state: None,
         client_settings: None,
         create_config: config,
+        session_scope: None,
     }
 }
 

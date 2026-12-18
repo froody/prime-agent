@@ -106,11 +106,7 @@ fn the_delete_confirm_hint_and_the_cleared_arm() {
         .expect("the child row");
     mode.selected = child_index;
     mode.handle_key("ctrl+x");
-    let hint = mode
-        .render_hints(120, None)
-        .iter()
-        .map(|span| span.content.as_str())
-        .collect::<String>();
+    let hint = flat_hints(&mode.render_hints(120, None));
     assert!(
         hint.contains("again to stop"),
         "the confirm hint row: {hint}"
@@ -255,22 +251,14 @@ fn the_confirm_hint_rides_the_current_live_work() {
         .position(|row| row.summary.get("rlmChildId").is_some())
         .expect("the child row");
     mode.handle_key("ctrl+x");
-    let hint = mode
-        .render_hints(120, None)
-        .iter()
-        .map(|span| span.content.as_str())
-        .collect::<String>();
+    let hint = flat_hints(&mode.render_hints(120, None));
     assert!(
         hint.contains("again to stop"),
         "the running row's confirm reads stop: {hint}"
     );
     mode.roster[1]["status"] = serde_json::json!("idle");
     mode.rebuild_rows();
-    let hint = mode
-        .render_hints(120, None)
-        .iter()
-        .map(|span| span.content.as_str())
-        .collect::<String>();
+    let hint = flat_hints(&mode.render_hints(120, None));
     assert!(
         hint.contains("again to delete"),
         "the settled row's confirm reads delete: {hint}"

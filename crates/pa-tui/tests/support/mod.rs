@@ -174,6 +174,7 @@ pub fn view_options(socket: &Path) -> AgentsViewOptions {
         incident_notice_state: None,
         client_settings: None,
         create_config: json!({}),
+        session_scope: None,
     }
 }
 

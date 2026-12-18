@@ -67,6 +67,8 @@ pub struct SessionSummary {
     pub session_name: Option<String>,
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<pa_types::session::GitContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
     pub is_streaming: bool,
     pub is_compacting: bool,

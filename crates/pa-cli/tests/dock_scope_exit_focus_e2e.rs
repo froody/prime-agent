@@ -227,6 +227,7 @@ async fn run_scoped_view(
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     };
     let plan = AgentsHeadlessPlan {
         steps,

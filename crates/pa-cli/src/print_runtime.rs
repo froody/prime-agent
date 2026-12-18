@@ -1586,8 +1586,25 @@ fn select_headless_session(options: &RunOptions) -> Result<HeadlessSession, Stri
         };
     }
     if options.session.continue_recent {
+        let settings = pa_core::settings::SettingsManager::create(cwd, &options.config.agent_dir);
+        let active_scope = settings.get_session_scope().and_then(|configured| {
+            let ladder = pa_core::session::scope::resolve_scope_ladder(cwd, Some(configured));
+            let active = ladder.active().clone();
+            (!active.is_all()).then_some(active)
+        });
+        let found = match active_scope.as_ref() {
+            Some(filter) => {
+                let matcher =
+                    pa_core::session::scope::SessionScopeMatcher::from_filter(filter.clone());
+                pa_core::session::discovery::find_most_recent_session_for_scope(
+                    &session_dir,
+                    &matcher,
+                )
+            }
+            None => find_most_recent_session_for_cwd(&session_dir, cwd),
+        };
         // Absolute like the resume arm (TS `setSessionFile` resolves it).
-        if let Some(path) = find_most_recent_session_for_cwd(&session_dir, cwd) {
+        if let Some(path) = found {
             return Ok(HeadlessSession::Open(
                 std::path::absolute(&path).map_err(|error| error.to_string())?,
             ));

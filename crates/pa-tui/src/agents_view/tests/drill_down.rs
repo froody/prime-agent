@@ -54,6 +54,7 @@ fn pending_ancestors_expand_and_selection_restores_after_reentry() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     mode.roster = vec![
         roster_entry("p", "idle", &parent_summary("p")),

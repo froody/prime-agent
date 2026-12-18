@@ -60,6 +60,13 @@ impl ContentSearch {
         self.matches.as_ref().map(|(_, ids)| ids)
     }
 
+    /// Drop cached matches and in-flight query tracking when the scope changes.
+    pub(super) fn reset_for_scope(&mut self) {
+        self.armed = None;
+        self.requested = None;
+        self.matches = None;
+    }
+
     /// Whether the list still waits for the scan of `query`.
     pub(super) fn pending(&self, query: &str) -> bool {
         self.matches
@@ -88,13 +95,16 @@ impl AgentsViewMode {
         self.query_changed(false);
     }
 
-    /// One landed scan: only the answer to the query last sent applies.
+    /// One landed scan: only the answer to the query and scope last sent applies.
     pub(super) fn apply_content_search(
         &mut self,
         query: String,
+        scope: &pa_types::session_scope::SessionScopeFilter,
         outcome: Result<Vec<String>, String>,
     ) {
-        if self.content_search.requested.as_deref() != Some(query.as_str()) {
+        if self.content_search.requested.as_deref() != Some(query.as_str())
+            || scope != self.active_session_scope()
+        {
             return;
         }
         match outcome {
@@ -117,6 +127,7 @@ pub(super) fn spawn_fetch(
     ui_tx: mpsc::UnboundedSender<UiInput>,
     session_dir: Option<PathBuf>,
     query: String,
+    scope: pa_types::session_scope::SessionScopeFilter,
 ) {
     let client = client.clone();
     tokio::spawn(async move {
@@ -126,7 +137,7 @@ pub(super) fn spawn_fetch(
                     id: None,
                     session_dir: session_dir.map(|dir| dir.to_string_lossy().into_owned()),
                     query: query.clone(),
-                    scope: None,
+                    scope: Some(scope.clone()),
                     rest: serde_json::Map::default(),
                 },
                 content_search_timeout_ms(),
@@ -142,6 +153,10 @@ pub(super) fn spawn_fetch(
                     .collect()
             })
             .map_err(|error| error.to_string());
-        let _ = ui_tx.send(UiInput::ContentSearchLoaded { query, outcome });
+        let _ = ui_tx.send(UiInput::ContentSearchLoaded {
+            query,
+            scope,
+            outcome,
+        });
     });
 }

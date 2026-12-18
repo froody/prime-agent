@@ -294,6 +294,7 @@ fn a_scoped_reopen_expands_a_nested_anchor_outside_the_carried_branch() {
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     mode.roster = vec![
         roster_entry("p", "idle", &parent_summary("p")),
@@ -334,6 +335,7 @@ fn returning_mode(
         incident_notice_state: None,
         client_settings: None,
         create_config: serde_json::json!({}),
+        session_scope: None,
     })
 }
 

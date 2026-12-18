@@ -183,6 +183,7 @@ fn mode_with_settings(
         incident_notice_state: None,
         client_settings: Some(settings),
         create_config: serde_json::json!({}),
+        session_scope: None,
     });
     mode.roster = vec![
         roster_entry("p", "idle", &parent_summary("p")),
@@ -207,10 +208,10 @@ fn ctrl_o_cycles_and_saves_the_mode_apart_from_the_chat_detail() {
         AgentsDetailMode::Details,
         "opens at the saved mode"
     );
-    assert!(flat(&mode.render_hints(200, None)).contains("Ctrl+O all"));
+    assert!(flat_hints(&mode.render_hints(200, None)).contains("Ctrl+O all"));
     mode.handle_key("ctrl+o");
     assert_eq!(mode.detail_mode, AgentsDetailMode::All);
-    assert!(flat(&mode.render_hints(200, None)).contains("Ctrl+O concise"));
+    assert!(flat_hints(&mode.render_hints(200, None)).contains("Ctrl+O concise"));
     mode.handle_key("ctrl+o");
     assert_eq!(mode.detail_mode, AgentsDetailMode::Concise);
     // Tab stays unbound in the view.

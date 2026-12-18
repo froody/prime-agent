@@ -14,6 +14,8 @@ pub struct SessionInfo {
     pub path: PathBuf,
     pub id: String,
     pub cwd: String,
+    /// Git repository context recorded in the session header, when available.
+    pub git: Option<pa_types::session::GitContext>,
     pub name: Option<String>,
     pub state: Option<String>,
     pub model: Option<(String, String)>,
@@ -604,6 +606,7 @@ impl SessionScanState {
             path: path.to_path_buf(),
             id: header.id.clone(),
             cwd: header.cwd.clone(),
+            git: header.git.clone(),
             name: acc.name.clone(),
             state: acc.state.clone(),
             model: acc.model.clone(),
