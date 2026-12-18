@@ -9,6 +9,8 @@
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pa_tui::agents_view::AgentsViewOptions;
@@ -256,14 +258,58 @@ pub fn accept_within_idle_window(listener: &UnixListener) -> Option<UnixStream> 
     }
 }
 
+/// Shutdown handle for a mock supervisor thread: sets `stop` and pokes the listening socket so a
+/// blocked `accept()` or `read_line()` exits promptly during teardown.
+pub struct MockStop {
+    stop: Arc<AtomicBool>,
+    socket: PathBuf,
+}
+
+impl MockStop {
+    pub fn new(socket: PathBuf) -> (Self, Arc<AtomicBool>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                stop: Arc::clone(&stop),
+                socket,
+            },
+            stop,
+        )
+    }
+
+    pub fn signal(&self) {
+        self.stop.store(true, Ordering::Release);
+        // Unblock a mock thread still parked in `UnixListener::accept()`.
+        let _ = UnixStream::connect(&self.socket);
+    }
+}
+
 /// Serve one client connection until it hangs up: send the protocol-7 `daemon_hello` advertising
 /// `capabilities`, then hand each request to `handle`. A request `handle` declines (returns
 /// `false`) gets the generic `success: true, data: {}` reply.
 pub fn serve_connection(
     stream: UnixStream,
     capabilities: &[&str],
+    handle: impl FnMut(&mut UnixStream, Request<'_>) -> bool,
+) {
+    static NEVER_STOP: AtomicBool = AtomicBool::new(false);
+    serve_connection_until(stream, capabilities, &NEVER_STOP, handle);
+}
+
+/// Like [`serve_connection`], but observes `stop` via a bounded socket read timeout so teardown
+/// cannot hang in `UnixStream::read_line` even if a client socket lingers open.
+pub fn serve_connection_until(
+    stream: UnixStream,
+    capabilities: &[&str],
+    stop: &AtomicBool,
     mut handle: impl FnMut(&mut UnixStream, Request<'_>) -> bool,
 ) {
+    // macOS inherits O_NONBLOCK from a nonblocking listener; ensure blocking mode with a short
+    // read timeout so `stop` is observed promptly without adding sleeps or dropping partial lines.
+    stream.set_nonblocking(false).expect("blocking mock stream");
+    stream
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("set mock read timeout");
     let mut writer = stream.try_clone().expect("clone mock socket");
     let mut reader = BufReader::new(stream);
     write_json(
@@ -277,12 +323,21 @@ pub fn serve_connection(
     );
     let mut line = String::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        if stop.load(Ordering::Acquire) {
+            break;
         }
-        let Ok(envelope) = serde_json::from_str::<Value>(line.trim()) else {
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(_) => break,
+        }
+        let trimmed = line.trim();
+        let envelope = serde_json::from_str::<Value>(trimmed).ok();
+        line.clear();
+        let Some(envelope) = envelope else {
             continue;
         };
         let id = envelope.get("id").and_then(Value::as_str).unwrap_or("");
@@ -371,9 +426,10 @@ where
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let outcome = runtime
-        .block_on(run_interactive(options(socket), UiMode::Headless(plan)))
-        .expect("interactive run");
+    let outcome = runtime.block_on(run_interactive(options(socket), UiMode::Headless(plan)));
+    // Shut down background tokio tasks (in-flight refreshes, handoff detach, client reader/writer)
+    // so every client socket closes before joining the mock supervisor thread.
+    drop(runtime);
     handle.join().expect("mock supervisor finished");
-    outcome
+    outcome.expect("interactive run")
 }

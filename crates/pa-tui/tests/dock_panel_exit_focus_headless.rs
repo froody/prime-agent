@@ -9,6 +9,8 @@
 mod support;
 
 use std::os::unix::net::UnixListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pa_tui::interactive::{
@@ -18,109 +20,121 @@ use pa_tui::interactive::{
 use serde_json::{json, Value};
 
 use support::{
-    attach_response, create_response, detach_response, options, serve_connection,
-    session_stats_response, write_json, Request,
+    attach_response, create_response, detach_response, options, serve_connection_until,
+    session_stats_response, write_json, MockStop, Request,
 };
 
 struct MockSupervisor {
     listener: UnixListener,
     /// The factory graph reply; `Some` also advertises the factory lane.
     factory_graph: Option<Value>,
+    stop: Arc<AtomicBool>,
 }
 
 impl MockSupervisor {
-    fn bind(socket: &std::path::Path, factory_graph: Option<Value>) -> Self {
+    fn bind(socket: &std::path::Path, factory_graph: Option<Value>, stop: Arc<AtomicBool>) -> Self {
         MockSupervisor {
             listener: UnixListener::bind(socket).expect("bind mock socket"),
             factory_graph,
+            stop,
         }
     }
 
     /// Serve one connection: attach the session with the goal state, then answer the loop's
-    /// requests.
+    /// requests until EOF or teardown shutdown.
     fn serve(self) {
-        let (stream, _) = self.listener.accept().expect("accept");
+        let Ok((stream, _)) = self.listener.accept() else {
+            return;
+        };
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
         // The hello advertises the kernel-bash activity capability: the registry poll is
         // capability-gated (the dock and the shells view stay empty without it).
         let mut capabilities = vec!["kernel_bash_activity"];
         if self.factory_graph.is_some() {
             capabilities.push("factory_activity");
         }
-        serve_connection(stream, &capabilities, |writer, Request { id, kind, .. }| {
-            match kind {
-                "create" => {
-                    write_json(writer, &create_response(id));
-                }
-                "attach" => {
-                    write_json(writer, &attach_data(id));
-                }
-                "heartbeats_list" => {
-                    write_json(
-                        writer,
-                        &json!({
-                            "type": "response",
-                            "id": id,
-                            "command": "heartbeats_list",
-                            "success": true,
-                            "data": {
-                                "heartbeats": [
-                                    {
-                                        "job": {
-                                            "id": "hb-1",
-                                            "status": "active",
-                                            "source": "heartbeat",
-                                            "activeSessionId": "s1",
-                                            "sessionId": "sess-1",
-                                            "label": "Workspace tidy",
-                                            "prompt": "tidy the workspace hourly",
-                                            "schedule": {"kind": "interval", "expression": "every 30m"},
+        serve_connection_until(
+            stream,
+            &capabilities,
+            &self.stop,
+            |writer, Request { id, kind, .. }| {
+                match kind {
+                    "create" => {
+                        write_json(writer, &create_response(id));
+                    }
+                    "attach" => {
+                        write_json(writer, &attach_data(id));
+                    }
+                    "heartbeats_list" => {
+                        write_json(
+                            writer,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "heartbeats_list",
+                                "success": true,
+                                "data": {
+                                    "heartbeats": [
+                                        {
+                                            "job": {
+                                                "id": "hb-1",
+                                                "status": "active",
+                                                "source": "heartbeat",
+                                                "activeSessionId": "s1",
+                                                "sessionId": "sess-1",
+                                                "label": "Workspace tidy",
+                                                "prompt": "tidy the workspace hourly",
+                                                "schedule": {"kind": "interval", "expression": "every 30m"},
+                                            },
+                                            "sessionName": "dock exit focus",
+                                            "firstMessage": "hello",
                                         },
-                                        "sessionName": "dock exit focus",
-                                        "firstMessage": "hello",
-                                    },
-                                ]
-                            },
-                        }),
-                    );
+                                    ]
+                                },
+                            }),
+                        );
+                    }
+                    "list_kernel_bash" => {
+                        write_json(
+                            writer,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "list_kernel_bash",
+                                "success": true,
+                                "data": {
+                                    "activities": [
+                                        {"id": "shell-1", "command": "render the frames", "pid": 4242, "status": "running"},
+                                    ]
+                                },
+                            }),
+                        );
+                    }
+                    "factory_activity" => {
+                        write_json(
+                            writer,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "factory_activity",
+                                "success": true,
+                                "data": self.factory_graph.clone().unwrap_or(Value::Null),
+                            }),
+                        );
+                    }
+                    "get_session_stats" => {
+                        write_json(writer, &session_stats_response(id));
+                    }
+                    "detach" => {
+                        write_json(writer, &detach_response(id));
+                    }
+                    _ => return false,
                 }
-                "list_kernel_bash" => {
-                    write_json(
-                        writer,
-                        &json!({
-                            "type": "response",
-                            "id": id,
-                            "command": "list_kernel_bash",
-                            "success": true,
-                            "data": {
-                                "activities": [
-                                    {"id": "shell-1", "command": "render the frames", "pid": 4242, "status": "running"},
-                                ]
-                            },
-                        }),
-                    );
-                }
-                "factory_activity" => {
-                    write_json(
-                        writer,
-                        &json!({
-                            "type": "response",
-                            "id": id,
-                            "command": "factory_activity",
-                            "success": true,
-                            "data": self.factory_graph.clone().unwrap_or(Value::Null),
-                        }),
-                    );
-                }
-                "get_session_stats" => {
-                    write_json(writer, &session_stats_response(id));
-                }
-                "detach" => {
-                    write_json(writer, &detach_response(id));
-                }
-                _ => return false,
-            }
-            true
-        });
+                true
+            },
+        );
     }
 }
 
@@ -150,7 +164,8 @@ fn run_plan_with(
     std::env::remove_var("TMUX");
     let dir = tempfile::TempDir::new().expect("temp dir");
     let socket = dir.path().join("tui.sock");
-    let supervisor = MockSupervisor::bind(&socket, factory_graph);
+    let (mock_stop, stop_flag) = MockStop::new(socket.clone());
+    let supervisor = MockSupervisor::bind(&socket, factory_graph, stop_flag);
     let handle = std::thread::spawn(move || supervisor.serve());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -162,23 +177,25 @@ fn run_plan_with(
         width: 100,
         height: 30,
     };
-    let outcome = runtime
-        .block_on(async {
-            match open_panel {
-                Some(panel) => {
-                    Box::pin(run_interactive_agents_view_open(
-                        options(socket),
-                        UiMode::Headless(plan),
-                        Some(panel),
-                    ))
-                    .await
-                }
-                None => Box::pin(run_interactive(options(socket), UiMode::Headless(plan))).await,
+    let outcome = runtime.block_on(async {
+        match open_panel {
+            Some(panel) => {
+                Box::pin(run_interactive_agents_view_open(
+                    options(socket),
+                    UiMode::Headless(plan),
+                    Some(panel),
+                ))
+                .await
             }
-        })
-        .expect("interactive run");
+            None => Box::pin(run_interactive(options(socket), UiMode::Headless(plan))).await,
+        }
+    });
+    // Tear down background tokio tasks so client sockets close before joining, and signal the mock
+    // supervisor so teardown never hangs in `accept()` or `UnixStream::read_line()`.
+    drop(runtime);
+    mock_stop.signal();
     handle.join().expect("mock supervisor finished");
-    outcome
+    outcome.expect("interactive run")
 }
 
 fn key(code: KeyCode) -> HeadlessStep {
@@ -492,4 +509,37 @@ fn agents_view_factory_panel_opens_on_the_run_list_and_returns() {
         outcome.return_to_agents_view,
         "the page's close returns to the agents view"
     );
+}
+
+/// Regression: signaling teardown unblocks `MockSupervisor::serve` from `UnixStream::read_line`
+/// even when a lingering client socket has not closed yet.
+#[test]
+fn mock_supervisor_exits_on_shutdown_even_with_open_client_stream() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let socket = dir.path().join("tui.sock");
+    let (mock_stop, stop_flag) = MockStop::new(socket.clone());
+    let supervisor = MockSupervisor::bind(&socket, None, stop_flag);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        supervisor.serve();
+        let _ = done_tx.send(());
+    });
+
+    let client = UnixStream::connect(&socket).expect("connect mock client");
+    let mut reader = BufReader::new(client);
+    let mut hello = String::new();
+    reader.read_line(&mut hello).expect("read daemon_hello");
+    assert!(hello.contains("daemon_hello"), "got: {hello}");
+
+    // Leave `reader` (and the underlying client stream) open while signaling teardown.
+    mock_stop.signal();
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("MockSupervisor::serve must exit promptly on shutdown");
+    handle.join().expect("mock supervisor finished");
+    drop(reader);
 }
