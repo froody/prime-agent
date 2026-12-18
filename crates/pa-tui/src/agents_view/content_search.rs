@@ -126,6 +126,7 @@ pub(super) fn spawn_fetch(
                     id: None,
                     session_dir: session_dir.map(|dir| dir.to_string_lossy().into_owned()),
                     query: query.clone(),
+                    scope: None,
                     rest: serde_json::Map::default(),
                 },
                 content_search_timeout_ms(),

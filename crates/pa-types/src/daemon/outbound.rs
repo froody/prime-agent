@@ -150,6 +150,8 @@ pub struct DaemonSavedSessionInfo {
     pub usage: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<crate::session::GitContext>,
     #[serde(flatten)]
     pub rest: JsonMap,
 }

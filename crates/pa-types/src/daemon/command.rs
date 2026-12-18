@@ -627,6 +627,8 @@ pub enum DaemonCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_dir: Option<String>,
         query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<crate::session_scope::SessionScopeFilter>,
         #[serde(flatten)]
         rest: JsonMap,
     },

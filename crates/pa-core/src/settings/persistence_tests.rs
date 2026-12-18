@@ -460,3 +460,42 @@ fn project_percentage_overrides_global_and_stale_writes_preserve_external_settin
     first.reload().unwrap();
     assert_eq!(first.get_compaction_threshold_percent(), 60.5);
 }
+
+#[test]
+fn session_scope_is_global_only_and_preserves_overrides_when_default_updates() {
+    use crate::session::scope::{SessionScopeMode, SessionScopeSetting};
+
+    let (storage, mut manager) = fixture(
+        r#"{"sessionScope":{"default":"repo","overrides":{"~/src/prime-agent":"dir"},"groups":{"pair":["repo:neara/polez","repo:neara/infra"]}}}"#,
+    );
+    // Project scope cannot override global `sessionScope`.
+    storage
+        .with_lock(SettingsScope::Project, &mut |_| {
+            Some(r#"{"sessionScope":"dir"}"#.into())
+        })
+        .unwrap();
+    manager.reload().unwrap();
+    assert_eq!(manager.get_session_scope_default(), SessionScopeMode::Repo);
+    assert!(matches!(
+        manager.settings().session_scope,
+        Some(SessionScopeSetting::Config(_))
+    ));
+
+    // Updating the default mode preserves existing overrides and groups.
+    manager
+        .set_session_scope_default(SessionScopeMode::Subpath)
+        .unwrap();
+    let reopened = manager.reopen();
+    assert_eq!(
+        reopened.get_session_scope_default(),
+        SessionScopeMode::Subpath
+    );
+    let Some(SessionScopeSetting::Config(cfg)) = reopened.get_session_scope() else {
+        panic!("expected structured sessionScope config to survive default update");
+    };
+    assert_eq!(
+        cfg.overrides.get("~/src/prime-agent"),
+        Some(&SessionScopeMode::Dir)
+    );
+    assert!(cfg.groups.contains_key("pair"));
+}

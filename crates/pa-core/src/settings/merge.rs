@@ -7,7 +7,12 @@ use super::types::Settings;
 /// Deep merge: overrides win; nested objects merge recursively; arrays and scalars replace.
 pub fn deep_merge(base: &Settings, overrides: &Settings) -> Settings {
     let mut base_value = serde_json::to_value(base).unwrap_or_default();
-    let overrides_value = serde_json::to_value(overrides).unwrap_or_default();
+    let mut overrides_value = serde_json::to_value(overrides).unwrap_or_default();
+    // `sessionScope` is global-only so project `.prime/settings.json` cannot
+    // override or hide the user's session history.
+    if let Some(obj) = overrides_value.as_object_mut() {
+        obj.remove("sessionScope");
+    }
     merge_values(&mut base_value, &overrides_value);
     serde_json::from_value(base_value).unwrap_or_default()
 }

@@ -144,17 +144,18 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn long_cache_retention(&self) -> bool {
-        self.manager().get_long_cache_retention()
+        self.with_manager(|manager| manager.get_long_cache_retention())
     }
 
     fn set_long_cache_retention(&self, enabled: bool) -> Result<()> {
-        let mut manager = self.manager();
-        manager.set_long_cache_retention(enabled)?;
+        self.write_setting(|manager| manager.set_long_cache_retention(enabled))?;
         // Adoption bookkeeping stays off the UI input/paint path.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let agent_dir = self.agent_dir.clone();
+            let settings = self.clone();
             runtime.spawn_blocking(move || {
-                let client = pa_core::session_engine::telemetry::build_client(&manager, &agent_dir);
+                let manager = settings.read_manager();
+                let client =
+                    pa_core::session_engine::telemetry::build_client(&manager, &settings.agent_dir);
                 let mut properties = pa_telemetry::Properties::new();
                 properties.set("enabled", serde_json::json!(enabled));
                 client.track("long cache retention changed", properties);
@@ -164,17 +165,18 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn prompt_cache_keepalive(&self) -> bool {
-        self.manager().get_prompt_cache_keepalive()
+        self.with_manager(|manager| manager.get_prompt_cache_keepalive())
     }
 
     fn set_prompt_cache_keepalive(&self, enabled: bool) -> Result<()> {
-        let mut manager = self.manager();
-        manager.set_prompt_cache_keepalive(enabled)?;
+        self.write_setting(|manager| manager.set_prompt_cache_keepalive(enabled))?;
         // Adoption bookkeeping stays off the UI input/paint path.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let agent_dir = self.agent_dir.clone();
+            let settings = self.clone();
             runtime.spawn_blocking(move || {
-                let client = pa_core::session_engine::telemetry::build_client(&manager, &agent_dir);
+                let manager = settings.read_manager();
+                let client =
+                    pa_core::session_engine::telemetry::build_client(&manager, &settings.agent_dir);
                 let mut properties = pa_telemetry::Properties::new();
                 properties.set("enabled", serde_json::json!(enabled));
                 client.track("prompt cache keepalive changed", properties);
@@ -204,6 +206,18 @@ impl ClientSettings for CliClientSettings {
                 let _ = client.shutdown().await;
             });
         }
+        Ok(())
+    }
+
+    fn session_scope(&self) -> String {
+        self.with_manager(|manager| manager.get_session_scope_default().as_setting_str())
+    }
+
+    fn set_session_scope(&self, scope: &str) -> Result<()> {
+        let parsed: pa_core::session::scope::SessionScopeMode = scope
+            .parse()
+            .map_err(|error: String| anyhow::anyhow!("{error}"))?;
+        self.write_setting(|manager| manager.set_session_scope_default(parsed))?;
         Ok(())
     }
 
@@ -354,11 +368,11 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn decision_model(&self) -> Option<String> {
-        self.manager().get_decision_model()
+        self.with_manager(|manager| manager.get_decision_model())
     }
 
     fn set_decision_model(&self, model: Option<&str>) -> Result<()> {
-        self.manager().set_decision_model(model)
+        self.write_setting(|manager| manager.set_decision_model(model))
     }
     setting!(
         enable_skill_commands,

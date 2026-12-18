@@ -42,6 +42,47 @@ impl SettingsManager {
         self.save_global_scope(&["webSearchProvider"])
     }
 
+    /// Global-only `sessionScope` policy (`None` means `"all"`, preserving
+    /// unscoped behavior). Project settings cannot override this.
+    #[must_use]
+    pub fn get_session_scope(&self) -> Option<&crate::session::scope::SessionScopeSetting> {
+        self.global_settings().session_scope.as_ref()
+    }
+
+    /// The top-level default mode of `sessionScope` (`"all"` when unset).
+    #[must_use]
+    pub fn get_session_scope_default(&self) -> crate::session::scope::SessionScopeMode {
+        self.global_settings()
+            .session_scope
+            .as_ref()
+            .map_or(crate::session::scope::SessionScopeMode::All, |setting| {
+                setting.default_mode().clone()
+            })
+    }
+
+    /// Persist the default `sessionScope` mode to the global settings scope.
+    /// Preserves any existing `overrides`/`groups` object when present.
+    ///
+    /// # Errors
+    /// Returns an error when the global scope cannot be saved.
+    pub fn set_session_scope_default(
+        &mut self,
+        mode: crate::session::scope::SessionScopeMode,
+    ) -> Result<()> {
+        use crate::session::scope::SessionScopeSetting;
+        let next = match self.global_settings().session_scope.clone() {
+            Some(SessionScopeSetting::Config(mut config))
+                if !config.overrides.is_empty() || !config.groups.is_empty() =>
+            {
+                config.default = mode;
+                SessionScopeSetting::Config(config)
+            }
+            _ => SessionScopeSetting::Mode(mode),
+        };
+        self.global_mut().session_scope = Some(next);
+        self.save_global_scope(&["sessionScope"])
+    }
+
     /// Whether provider requests ask for long prompt-cache retention (default off).
     #[must_use]
     pub fn get_long_cache_retention(&self) -> bool {

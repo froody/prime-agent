@@ -68,6 +68,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "markdown",
     "warnings",
     "sessionDir",
+    "sessionScope",
     "contextSearchPolicy",
     "requestTiming",
     "turnMeter",

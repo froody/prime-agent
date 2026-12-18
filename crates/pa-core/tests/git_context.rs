@@ -67,12 +67,15 @@ fn reads_branch_commit_and_normalized_repo_url() {
     );
     let sha = commit(repo.path(), "init");
 
+    let canonical = std::fs::canonicalize(repo.path()).unwrap();
     assert_eq!(
         capture_git_context(repo.path()),
         Some(pa_types::session::GitContext {
             repo_url: Some("https://github.com/acme/widgets.git".to_string()),
             commit: Some(sha),
             branch: Some("main".to_string()),
+            common_dir: Some(canonical.join(".git").to_string_lossy().into_owned()),
+            repo_root: Some(canonical.to_string_lossy().into_owned()),
         })
     );
 }
@@ -154,12 +157,18 @@ fn captures_context_in_nested_subdir_and_worktree() {
         ],
     );
 
+    let canonical_repo = std::fs::canonicalize(&repo).unwrap();
+    let canonical_worktree = std::fs::canonicalize(&worktree).unwrap();
+    let expected_common_dir = canonical_repo.join(".git").to_string_lossy().into_owned();
+
     assert_eq!(
         capture_git_context(&nested),
         Some(pa_types::session::GitContext {
             repo_url: Some("https://github.com/acme/widgets.git".to_string()),
             commit: Some(sha.clone()),
             branch: Some("main".to_string()),
+            common_dir: Some(expected_common_dir.clone()),
+            repo_root: Some(canonical_repo.to_string_lossy().into_owned()),
         })
     );
     assert!(worktree.join(".git").is_file());
@@ -169,6 +178,8 @@ fn captures_context_in_nested_subdir_and_worktree() {
             repo_url: Some("https://github.com/acme/widgets.git".to_string()),
             commit: Some(sha),
             branch: Some("feat/wt".to_string()),
+            common_dir: Some(expected_common_dir),
+            repo_root: Some(canonical_worktree.to_string_lossy().into_owned()),
         })
     );
 }
@@ -199,6 +210,7 @@ fn dirty_tree_does_not_change_capture() {
     let sha = commit(repo.path(), "init");
     // Leave the tree dirty: capture ignores worktree state.
     std::fs::write(repo.path().join("file.txt"), "dirty\n").unwrap();
+    let canonical = std::fs::canonicalize(repo.path()).unwrap();
 
     assert_eq!(
         capture_git_context(repo.path()),
@@ -206,6 +218,8 @@ fn dirty_tree_does_not_change_capture() {
             repo_url: Some("https://github.com/acme/widgets.git".to_string()),
             commit: Some(sha),
             branch: Some("main".to_string()),
+            common_dir: Some(canonical.join(".git").to_string_lossy().into_owned()),
+            repo_root: Some(canonical.to_string_lossy().into_owned()),
         })
     );
 }
@@ -232,6 +246,8 @@ fn ts_binary_session_header_round_trips() {
             repo_url: Some("https://github.com/acme/widgets.git".to_string()),
             commit: Some("5a0875f3b33b639d2d7a57ee51ca19d44fa7ce70".to_string()),
             branch: Some("main".to_string()),
+            common_dir: None,
+            repo_root: None,
         })
     );
     // The Rust side re-serializes to the same camelCase wire shape.
@@ -264,6 +280,7 @@ fn session_header_captures_git_context() {
     );
     let sha = commit(repo.path(), "init");
 
+    let canonical = std::fs::canonicalize(repo.path()).unwrap();
     let manager = SessionManager::persisted(repo.path(), sessions.path());
     assert_eq!(
         manager.get_header().and_then(|header| header.git.clone()),
@@ -271,6 +288,8 @@ fn session_header_captures_git_context() {
             repo_url: Some("https://github.com/acme/widgets.git".to_string()),
             commit: Some(sha),
             branch: Some("main".to_string()),
+            common_dir: Some(canonical.join(".git").to_string_lossy().into_owned()),
+            repo_root: Some(canonical.to_string_lossy().into_owned()),
         })
     );
 }

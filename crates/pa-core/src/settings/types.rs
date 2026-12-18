@@ -498,6 +498,11 @@ pub struct Settings {
     /// Session storage can restore executable kernel state, so only global
     /// settings (or an explicit CLI/environment override) may select it.
     pub session_dir: Option<String>,
+    /// Global-only optional directory-scoped session history policy (`"all"`,
+    /// `"dir"`, `"subpath"`, `"repo"`, or `{ default, overrides, groups }`).
+    /// Project settings cannot override this so repositories cannot silently
+    /// hide the user's session history.
+    pub session_scope: Option<crate::session::scope::SessionScopeSetting>,
     /// Log per-request provider timing phases to the diagnostic log
     /// (unset means OFF, exactly the TS default).
     pub request_timing: Option<bool>,

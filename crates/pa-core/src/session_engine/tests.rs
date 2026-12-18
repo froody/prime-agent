@@ -1744,6 +1744,9 @@ async fn run_boundaries_record_git_state() {
             _ => None,
         })
         .collect();
+    let canonical_repo = std::fs::canonicalize(repo.path()).unwrap();
+    let expected_common_dir = Some(canonical_repo.join(".git").to_string_lossy().into_owned());
+    let expected_repo_root = Some(canonical_repo.to_string_lossy().into_owned());
     assert_eq!(
         git_states,
         vec![
@@ -1751,11 +1754,15 @@ async fn run_boundaries_record_git_state() {
                 repo_url: None,
                 commit: Some(second_sha.clone()),
                 branch: Some("main".to_string()),
+                common_dir: expected_common_dir.clone(),
+                repo_root: expected_repo_root.clone(),
             },
             pa_types::session::GitContext {
                 repo_url: None,
                 commit: Some(second_sha),
                 branch: Some("feature".to_string()),
+                common_dir: expected_common_dir,
+                repo_root: expected_repo_root,
             },
         ]
     );

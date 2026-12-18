@@ -243,6 +243,19 @@ pub fn settings_menu_rows(current: &SettingsCurrentValues) -> Vec<SettingsMenuRo
             submenu: None,
         },
         SettingsMenuRow {
+            id: "session-scope",
+            label: "Session scope",
+            description: "Default directory/repository scope for the session picker and --continue",
+            current: current.session_scope.clone(),
+            values: Some(vec![
+                "all".into(),
+                "dir".into(),
+                "subpath".into(),
+                "repo".into(),
+            ]),
+            submenu: None,
+        },
+        SettingsMenuRow {
             id: "builtin-skills",
             label: "Built-in skills",
             description: "Load built-in skills shipped with prime-agent (takes effect after reload)",
@@ -455,6 +468,7 @@ pub struct SettingsCurrentValues {
     pub builtin_skills: bool,
     pub harness_refinements: bool,
     pub web_search_provider: String,
+    pub session_scope: String,
     pub long_cache_retention: bool,
     pub prompt_cache_keepalive: bool,
     pub hardware_cursor: bool,

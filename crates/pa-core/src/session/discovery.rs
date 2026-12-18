@@ -4,7 +4,12 @@
 
 use std::path::{Path, PathBuf};
 
+use std::collections::HashMap;
+
+use pa_types::session::GitContext;
+
 use super::manager::read_session_header;
+use super::scope::{resolve_dir_identity, DirGitIdentity, SessionScopeMatcher};
 
 /// The minimum normalized length before a "did you mean" suggestion is offered.
 const SUGGESTION_MIN_LENGTH: usize = 4;
@@ -15,6 +20,7 @@ pub struct SessionHeaderInfo {
     pub path: PathBuf,
     pub id: String,
     pub cwd: String,
+    pub git: Option<GitContext>,
 }
 
 /// Where a `--resume` selector resolved to, mirroring `ResolvedSession`.
@@ -131,6 +137,7 @@ pub fn scan_session_headers(session_dir: &Path) -> Vec<SessionHeaderInfo> {
                 path,
                 id: header.id,
                 cwd: header.cwd,
+                git: header.git,
             });
         }
     }
@@ -143,6 +150,47 @@ pub fn find_most_recent_session_for_cwd(session_dir: &Path, cwd: &Path) -> Optio
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = scan_session_headers(session_dir)
         .into_iter()
         .filter(|header| header_matches_cwd(header, cwd))
+        .filter_map(|header| {
+            std::fs::metadata(&header.path)
+                .and_then(|meta| meta.modified())
+                .map(|modified| (modified, header.path))
+                .ok()
+        })
+        .collect();
+    candidates.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    candidates.into_iter().map(|(_, path)| path).next()
+}
+
+/// The newest session file in `session_dir` matching `matcher`, or `None`.
+///
+/// Legacy session headers lacking `common_dir`/`repo_root` fall back to a
+/// per-directory git identity probe (cached per unique `cwd` for this scan)
+/// when the recorded directory still exists on disk.
+#[must_use]
+pub fn find_most_recent_session_for_scope(
+    session_dir: &Path,
+    matcher: &SessionScopeMatcher,
+) -> Option<PathBuf> {
+    let mut dir_cache: HashMap<String, DirGitIdentity> = HashMap::new();
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = scan_session_headers(session_dir)
+        .into_iter()
+        .filter(|header| {
+            if matcher.matches(&header.cwd, header.git.as_ref()) {
+                return true;
+            }
+            let needs_probe = header
+                .git
+                .as_ref()
+                .is_none_or(|g| g.common_dir.is_none() || g.repo_root.is_none());
+            if !needs_probe {
+                return false;
+            }
+            let identity = dir_cache
+                .entry(header.cwd.clone())
+                .or_insert_with(|| resolve_dir_identity(Path::new(&header.cwd)));
+            let enriched = identity.enrich_git_context(header.git.as_ref());
+            matcher.matches(&header.cwd, enriched.as_ref())
+        })
         .filter_map(|header| {
             std::fs::metadata(&header.path)
                 .and_then(|meta| meta.modified())
@@ -462,6 +510,41 @@ mod tests {
         assert_eq!(
             find_most_recent_session_for_cwd(dir.path(), Path::new("/work")),
             None
+        );
+    }
+
+    #[test]
+    fn most_recent_session_for_scope_matches_repo_across_worktrees() {
+        let dir = temp_dir();
+        let in_scope = dir.path().join("in-scope.jsonl");
+        let out_of_scope = dir.path().join("out-of-scope.jsonl");
+        std::fs::write(
+            &in_scope,
+            r#"{"type":"session","version":3,"id":"in-scope","timestamp":"2026-01-01T00:00:00Z","cwd":"/wt/polez-a","git":{"repoUrl":"https://github.com/neara/polez.git"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &out_of_scope,
+            r#"{"type":"session","version":3,"id":"out-of-scope","timestamp":"2026-01-01T00:00:00Z","cwd":"/wt/other","git":{"repoUrl":"https://github.com/neara/other.git"}}"#,
+        )
+        .unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_mins(2);
+        std::fs::File::options()
+            .append(true)
+            .open(&out_of_scope)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+
+        let matcher =
+            SessionScopeMatcher::from_filter(pa_types::session_scope::SessionScopeFilter::Repo {
+                cwd: "/wt/polez-b".to_string(),
+                repo_id: Some("github.com/neara/polez".to_string()),
+                common_dir: None,
+            });
+        assert_eq!(
+            find_most_recent_session_for_scope(dir.path(), &matcher),
+            Some(in_scope)
         );
     }
 }

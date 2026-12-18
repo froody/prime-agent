@@ -12,7 +12,7 @@ use crate::ai::{
 use crate::JsonMap;
 
 /// Git repository identity captured alongside session headers and `git_state` entries.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -21,6 +21,10 @@ pub struct GitContext {
     pub commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub common_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
 }
 
 /// First line of a session file (`type: "session"`).

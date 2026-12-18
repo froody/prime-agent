@@ -49,6 +49,18 @@ pub trait ClientSettings: Send + Sync {
         anyhow::bail!("Web search settings are unavailable")
     }
 
+    /// Global default `sessionScope` (`all` / `dir` / `subpath` / `repo`; default `all`).
+    fn session_scope(&self) -> String {
+        "all".to_string()
+    }
+    /// Persist the global default `sessionScope` mode.
+    ///
+    /// # Errors
+    /// Returns an error for an unknown mode or a failed or unavailable store.
+    fn set_session_scope(&self, _scope: &str) -> Result<()> {
+        anyhow::bail!("Session scope settings are unavailable")
+    }
+
     /// Long prompt-cache retention for provider requests, off by default.
     fn long_cache_retention(&self) -> bool {
         false

@@ -308,6 +308,7 @@ impl SessionUi {
             values.builtin_skills = settings.enable_builtin_skills();
             values.harness_refinements = settings.harness_refinements();
             values.web_search_provider = settings.web_search_provider();
+            values.session_scope = settings.session_scope();
             values.long_cache_retention = settings.long_cache_retention();
             values.prompt_cache_keepalive = settings.prompt_cache_keepalive();
             values.hardware_cursor = settings.show_hardware_cursor();
@@ -335,6 +336,7 @@ impl SessionUi {
             values.harness_refinements = true;
             values.emoji_shortcodes = true;
             values.web_search_provider = "serper".to_string();
+            values.session_scope = "all".to_string();
             values.prompt_cache_keepalive = true;
             values.idle_eviction_minutes = "90".to_string();
             values.mermaid = "streaming".to_string();
@@ -531,6 +533,13 @@ impl SessionUi {
             "web-search-provider" => {
                 if let Some(settings) = &self.client_settings {
                     if let Err(error) = settings.set_web_search_provider(value) {
+                        self.error_row(&format!("{error:#}"), view);
+                    }
+                }
+            }
+            "session-scope" => {
+                if let Some(settings) = &self.client_settings {
+                    if let Err(error) = settings.set_session_scope(value) {
                         self.error_row(&format!("{error:#}"), view);
                     }
                 }

@@ -128,32 +128,50 @@ fn collect_probe_stdout(child: Option<Child>) -> Option<String> {
 /// the context exists when at least one probe succeeds. `branch` is
 /// `--show-current` semantics, so a detached HEAD yields no branch. The remote
 /// URL is normalized through the git-source parser when it parses, else kept
-/// verbatim.
+/// verbatim. `common_dir` (`--git-common-dir`) and `repo_root`
+/// (`--show-toplevel`) identify linked worktrees and repo-relative subpaths.
 ///
 /// Runs two concurrent probes in the common case: one `rev-parse` capturing
-/// commit + symbolic HEAD (structured so future `--git-common-dir` /
-/// `--show-toplevel` flags join the same spawn) and one `remote get-url origin`.
-/// Unborn branches (where `rev-parse HEAD` fails) fall back to
-/// `branch --show-current`.
+/// `common_dir`, `repo_root`, commit, and symbolic HEAD, plus one
+/// `remote get-url origin`. Unborn branches and bare repos fall back to
+/// individual probes so every field remains independently optional.
 #[must_use]
 pub fn capture_git_context(cwd: &Path) -> Option<GitContext> {
     if !may_be_in_git_repo(cwd) {
         return None;
     }
 
-    // Spawn both probes before waiting on either. Future repo-identity flags
-    // (e.g. `--path-format=absolute --git-common-dir --show-toplevel`) prepend
-    // before `HEAD` in the same `rev-parse` invocation at zero extra spawns.
-    let head_child = spawn_git_probe(cwd, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]);
+    let rev_parse_child = spawn_git_probe(
+        cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--show-toplevel",
+            "HEAD",
+            "--symbolic-full-name",
+            "HEAD",
+        ],
+    );
     let remote_child = spawn_git_probe(cwd, &["remote", "get-url", "origin"]);
 
-    let head_stdout = collect_probe_stdout(head_child);
+    let rev_parse_stdout = collect_probe_stdout(rev_parse_child);
     let remote = collect_probe_stdout(remote_child)
         .map(|stdout| stdout.trim().to_string())
         .filter(|value| !value.is_empty());
 
-    let (commit, branch) = if let Some(stdout) = head_stdout {
+    let (commit, branch, common_dir, repo_root) = if let Some(stdout) = rev_parse_stdout {
         let mut lines = stdout.lines();
+        let common_dir = lines
+            .next()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let repo_root = lines
+            .next()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let commit = lines
             .next()
             .map(str::trim)
@@ -165,17 +183,32 @@ pub fn capture_git_context(cwd: &Path) -> Option<GitContext> {
             .and_then(|value| value.strip_prefix("refs/heads/"))
             .filter(|value| !value.is_empty())
             .map(str::to_string);
-        (commit, branch)
+        (commit, branch, common_dir, repo_root)
     } else {
-        // Fresh repos with an unborn branch fail `rev-parse HEAD`; probe the
-        // branch name directly while preserving detached-HEAD semantics.
-        let branch = collect_probe_stdout(spawn_git_probe(cwd, &["branch", "--show-current"]))
-            .map(|stdout| stdout.trim().to_string())
-            .filter(|value| !value.is_empty());
-        (None, branch)
+        // Fresh repos with an unborn branch fail `rev-parse HEAD`, and bare
+        // repos fail `--show-toplevel`. Probe each field independently so
+        // partial context is still captured cleanly.
+        let fallback: [&[&str]; 4] = [
+            &["rev-parse", "HEAD"],
+            &["branch", "--show-current"],
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            &["rev-parse", "--show-toplevel"],
+        ];
+        let children = fallback.map(|args| spawn_git_probe(cwd, args));
+        let [commit, branch, common_dir, repo_root] = children.map(|child| {
+            collect_probe_stdout(child)
+                .map(|stdout| stdout.trim().to_string())
+                .filter(|value| !value.is_empty())
+        });
+        (commit, branch, common_dir, repo_root)
     };
 
-    if commit.is_none() && branch.is_none() && remote.is_none() {
+    if commit.is_none()
+        && branch.is_none()
+        && remote.is_none()
+        && common_dir.is_none()
+        && repo_root.is_none()
+    {
         return None;
     }
     Some(GitContext {
@@ -186,6 +219,8 @@ pub fn capture_git_context(cwd: &Path) -> Option<GitContext> {
         }),
         commit,
         branch,
+        common_dir,
+        repo_root,
     })
 }
 

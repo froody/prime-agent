@@ -16,6 +16,7 @@ pub mod incident;
 pub mod memory_release;
 pub mod platform;
 pub mod session;
+pub mod session_scope;
 pub mod skill_blocks;
 pub mod slash_commands;
 pub mod themes;
