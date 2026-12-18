@@ -247,6 +247,8 @@ enum UiInput {
     },
     /// A decoded SGR mouse report (the click grammar's input).
     Mouse(crate::mouse::MouseEvent),
+    /// A decoded terminal appearance report (DEC mode 2031 / DSR 997 / OSC 11).
+    Appearance(crate::theme::AppearanceReport),
     /// The headless plan's `Notify` step, popped in plan order.
     Notify(std::sync::Arc<tokio::sync::Notify>),
     Resize,
@@ -874,6 +876,9 @@ async fn run_agents_view_surface(
     renderer.draw(&mut mode);
     if matches!(renderer, Renderer::Terminal { .. }) {
         crate::program_resume::Target::Agents(&mode.options.cwd).report();
+        crate::theme::set_auto_theme_active(
+            mode.options.theme.trim() == crate::theme::AUTO_THEME_NAME,
+        );
     }
     // The saved catalog feeds the Inactive section (cwd + sessionDir scope); the scan runs while
     // the view is already interactive, so a large catalog never delays the first frame. The re-arm
@@ -1057,6 +1062,14 @@ async fn run_agents_view_surface(
                 // `Settled` is the plan's own settle no-op; `WaitRender` never reaches the batch
                 // pop (the pre-pass at the loop head owns it).
                 UiInput::Resize | UiInput::Settled | UiInput::WaitRender { .. } => {}
+                UiInput::Appearance(report) => {
+                    if let Some(appearance) = crate::theme::observe_appearance_report(&report) {
+                        mode.theme = crate::theme::Theme::builtin(
+                            appearance.builtin_theme_name(),
+                            crate::theme::detect_color_mode(),
+                        );
+                    }
+                }
                 UiInput::DeleteResult {
                     message,
                     tone,

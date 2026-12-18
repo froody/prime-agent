@@ -550,6 +550,8 @@ enum UiInput {
     Paste(String),
     /// A decoded mouse report (wheel turns; other reports are consumed at the source).
     Mouse(crate::mouse::MouseEvent),
+    /// A decoded terminal appearance report (DEC mode 2031 / DSR 997 / OSC 11).
+    Appearance(crate::theme::AppearanceReport),
     Submit(String),
     /// The headless `SubmitAndSettle` step (see [`HeadlessStep`]).
     SubmitAndSettle {

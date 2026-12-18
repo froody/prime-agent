@@ -271,6 +271,14 @@ async fn drive_onboarding_pane(
                 | UiInput::WaitIdle { .. }
                 | UiInput::ScrollTop
                 | UiInput::Resize => {}
+                UiInput::Appearance(report) => {
+                    if let Some(appearance) = crate::theme::observe_appearance_report(&report) {
+                        view.theme = crate::theme::Theme::builtin(
+                            appearance.builtin_theme_name(),
+                            crate::theme::detect_color_mode(),
+                        );
+                    }
+                }
                 }
             }
             maybe_request = drive.auth_panel_rx.recv() => {

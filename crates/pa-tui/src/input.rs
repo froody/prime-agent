@@ -76,6 +76,7 @@ pub(crate) fn request_reader_stop() {
 pub(crate) enum ReaderInput {
     Event(Event),
     Mouse(crate::mouse::MouseEvent),
+    Appearance(crate::theme::AppearanceReport),
     BurstPaste(String),
     /// The end of one terminal write: every input of the chunk was delivered before it. Not sent
     /// while the kitty probe shares crossterm's reader lock (the write boundary is unknown then).
@@ -326,7 +327,7 @@ fn burst_text(outputs: &[GuardOutput]) -> Option<(String, usize)> {
                 presses += 1;
             }
             // A reassembled report breaks the burst like a parsed mouse event.
-            GuardOutput::Mouse(_) => return None,
+            GuardOutput::Mouse(_) | GuardOutput::Appearance(_) => return None,
         }
     }
     Some((text, presses))
@@ -346,8 +347,12 @@ fn forward(outputs: Vec<GuardOutput>, on_input: &mut dyn FnMut(ReaderInput) -> b
     for output in outputs {
         let input = match output {
             GuardOutput::Event(event) if is_key_release(&event) => continue,
+            GuardOutput::Event(Event::AppearanceReport(report)) => {
+                ReaderInput::Appearance(report.into())
+            }
             GuardOutput::Event(event) => ReaderInput::Event(event),
             GuardOutput::Mouse(report) => ReaderInput::Mouse(report),
+            GuardOutput::Appearance(report) => ReaderInput::Appearance(report),
         };
         if !on_input(input) {
             return false;
@@ -608,6 +613,215 @@ fn is_raw_multiline_paste(text: &str) -> bool {
         }
     }
     false
+}
+
+const APPEARANCE_REPORT_MAX_BYTES: usize = 256;
+const BRACKETED_PASTE_START: &str = "\x1b[200~";
+const BRACKETED_PASTE_END: &str = "\x1b[201~";
+const APPEARANCE_REPORT_STARTS: [&str; 3] = ["\x1b[?997;", "\x1b[?2031;", "\x1b]11;"];
+
+/// Parse one complete terminal appearance report sequence:
+/// - `ESC [ ? 2031 ; <mode> $ y` (DECRPM for DEC private mode 2031)
+/// - `ESC [ ? 997 ; 1|2 n` (DSR 997 dark/light notification)
+/// - `ESC ] 11 ; <payload> BEL|ST` (OSC 11 background color reply)
+#[must_use]
+pub(crate) fn parse_appearance_sequence(bytes: &[u8]) -> Option<crate::theme::AppearanceReport> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (report, consumed) = match_appearance_report_prefix(text)?;
+    (consumed == text.len()).then_some(report)
+}
+
+fn match_appearance_report_prefix(s: &str) -> Option<(crate::theme::AppearanceReport, usize)> {
+    if let Some(rest) = s.strip_prefix("\x1b[?997;") {
+        let end = rest.find('n')?;
+        let params = &rest[..end];
+        if !params.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+            return None;
+        }
+        let appearance = match params.split(';').next()? {
+            "1" => crate::theme::TerminalAppearance::Dark,
+            "2" => crate::theme::TerminalAppearance::Light,
+            _ => return None,
+        };
+        return Some((
+            crate::theme::AppearanceReport::ColorScheme(appearance),
+            "\x1b[?997;".len() + end + 1,
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("\x1b[?2031;") {
+        let end = rest.find("$y")?;
+        let params = &rest[..end];
+        if !params.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+            return None;
+        }
+        let mode: u8 = params.split(';').next()?.parse().ok()?;
+        return Some((
+            crate::theme::AppearanceReport::Mode2031(mode),
+            "\x1b[?2031;".len() + end + 2,
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("\x1b]11;") {
+        let mut idx = 0;
+        let bytes = rest.as_bytes();
+        while idx < bytes.len() {
+            match bytes[idx] {
+                0x07 => {
+                    let payload = rest[..idx].to_string();
+                    return Some((
+                        crate::theme::AppearanceReport::Osc11Background(payload),
+                        "\x1b]11;".len() + idx + 1,
+                    ));
+                }
+                0x1b => {
+                    if bytes.get(idx + 1) == Some(&b'\\') {
+                        let payload = rest[..idx].to_string();
+                        return Some((
+                            crate::theme::AppearanceReport::Osc11Background(payload),
+                            "\x1b]11;".len() + idx + 2,
+                        ));
+                    }
+                    return None;
+                }
+                _ => idx += 1,
+            }
+        }
+    }
+    None
+}
+
+fn is_partial_appearance_report(s: &str) -> bool {
+    if s.len() > APPEARANCE_REPORT_MAX_BYTES {
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix("\x1b[?997;") {
+        return rest.bytes().all(|b| b.is_ascii_digit() || b == b';');
+    }
+    if let Some(rest) = s.strip_prefix("\x1b[?2031;") {
+        let body = rest.strip_suffix('$').unwrap_or(rest);
+        return body.bytes().all(|b| b.is_ascii_digit() || b == b';');
+    }
+    if let Some(rest) = s.strip_prefix("\x1b]11;") {
+        let body = rest.strip_suffix('\x1b').unwrap_or(rest);
+        return !body.bytes().any(|b| b == 0x07 || b == 0x1b);
+    }
+    false
+}
+
+/// Output chunk from [`AppearanceStreamParser`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppearanceStreamChunk {
+    /// Non-report input bytes to forward to key/paste handling.
+    Passthrough(String),
+    /// A decoded terminal appearance report stripped out of the key stream.
+    Report(crate::theme::AppearanceReport),
+}
+
+/// Stream filter separating DEC mode 2031 / DSR 997 / OSC 11 appearance reports
+/// from ordinary terminal input while excluding bracketed pastes
+/// (`ESC [ 200 ~ ... ESC [ 201 ~`) so pasted escape sequences are never
+/// misinterpreted as terminal reports and real reports never leak into keys.
+#[derive(Debug, Default)]
+pub struct AppearanceStreamParser {
+    pending: String,
+    in_bracketed_paste: bool,
+}
+
+impl AppearanceStreamParser {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn in_bracketed_paste(&self) -> bool {
+        self.in_bracketed_paste
+    }
+
+    /// Feed a chunk of raw terminal stream text; returns passthrough chunks
+    /// and extracted appearance reports in arrival order.
+    pub fn feed(&mut self, data: &str) -> Vec<AppearanceStreamChunk> {
+        self.pending.push_str(data);
+        let mut out = Vec::new();
+        while !self.pending.is_empty() {
+            if self.in_bracketed_paste {
+                if let Some(pos) = self.pending.find(BRACKETED_PASTE_END) {
+                    let end = pos + BRACKETED_PASTE_END.len();
+                    let chunk = self.pending[..end].to_string();
+                    self.pending.drain(..end);
+                    self.in_bracketed_paste = false;
+                    out.push(AppearanceStreamChunk::Passthrough(chunk));
+                    continue;
+                }
+                // Hold a trailing prefix of ESC[201~ across read boundaries so
+                // paste termination is never missed.
+                let hold = longest_suffix_prefix(&self.pending, BRACKETED_PASTE_END);
+                let emit_len = self.pending.len() - hold;
+                if emit_len > 0 {
+                    let chunk = self.pending[..emit_len].to_string();
+                    self.pending.drain(..emit_len);
+                    out.push(AppearanceStreamChunk::Passthrough(chunk));
+                }
+                break;
+            }
+
+            if let Some((report, consumed)) = match_appearance_report_prefix(&self.pending) {
+                self.pending.drain(..consumed);
+                out.push(AppearanceStreamChunk::Report(report));
+            } else if self.pending.starts_with(BRACKETED_PASTE_START) {
+                self.pending.drain(..BRACKETED_PASTE_START.len());
+                self.in_bracketed_paste = true;
+                out.push(AppearanceStreamChunk::Passthrough(
+                    BRACKETED_PASTE_START.to_string(),
+                ));
+            } else if APPEARANCE_REPORT_STARTS
+                .iter()
+                .chain(std::iter::once(&BRACKETED_PASTE_START))
+                .any(|start| start.starts_with(&self.pending))
+                || is_partial_appearance_report(&self.pending)
+            {
+                break;
+            } else {
+                let end = self.pending[1..]
+                    .find('\x1b')
+                    .map_or(self.pending.len(), |idx| idx + 1);
+                let chunk = self.pending[..end].to_string();
+                self.pending.drain(..end);
+                out.push(AppearanceStreamChunk::Passthrough(chunk));
+            }
+        }
+        out
+    }
+
+    /// Flush non-report pending input (such as a lone `ESC` key) while keeping
+    /// recognized partial report prefixes buffered across Escape timeouts.
+    pub fn flush(&mut self) -> Vec<AppearanceStreamChunk> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let partial_report = APPEARANCE_REPORT_STARTS
+            .iter()
+            .any(|start| self.pending.starts_with(start))
+            || (self.pending.len() >= 3
+                && APPEARANCE_REPORT_STARTS
+                    .iter()
+                    .any(|start| start.starts_with(&self.pending)));
+        if partial_report && !self.in_bracketed_paste {
+            return Vec::new();
+        }
+        vec![AppearanceStreamChunk::Passthrough(std::mem::take(
+            &mut self.pending,
+        ))]
+    }
+}
+
+fn longest_suffix_prefix(haystack: &str, needle: &str) -> usize {
+    let max_len = haystack.len().min(needle.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        if haystack.is_char_boundary(haystack.len() - len) && haystack.ends_with(&needle[..len]) {
+            return len;
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -1260,5 +1474,112 @@ mod tests {
         assert_eq!(coalescer.take_held(), vec![paste]);
         assert_eq!(coalescer.poll_deadline(now), None);
         assert!(coalescer.take_held().is_empty());
+    }
+
+    #[test]
+    fn appearance_stream_parser_extracts_reports_across_split_chunks_and_flushes_lone_esc() {
+        use crate::theme::{AppearanceReport, TerminalAppearance};
+
+        let mut parser = AppearanceStreamParser::new();
+
+        // Split DEC mode 2031 DECRPM + DSR 997 + OSC 11 (BEL and ST) interleaved with typing.
+        let mut chunks = Vec::new();
+        for piece in [
+            "hi\x1b[?203",
+            "1;2$y",
+            "\x1b[?997;",
+            "2n",
+            "\x1b]11;rgb:ffff/",
+            "ffff/ffff\x1b\\",
+            "\x1b]11;rgb:10/10/10\x07!",
+        ] {
+            chunks.extend(parser.feed(piece));
+        }
+        assert_eq!(
+            chunks,
+            vec![
+                AppearanceStreamChunk::Passthrough("hi".to_string()),
+                AppearanceStreamChunk::Report(AppearanceReport::Mode2031(2)),
+                AppearanceStreamChunk::Report(AppearanceReport::ColorScheme(
+                    TerminalAppearance::Light
+                )),
+                AppearanceStreamChunk::Report(AppearanceReport::Osc11Background(
+                    "rgb:ffff/ffff/ffff".to_string()
+                )),
+                AppearanceStreamChunk::Report(AppearanceReport::Osc11Background(
+                    "rgb:10/10/10".to_string()
+                )),
+                AppearanceStreamChunk::Passthrough("!".to_string()),
+            ]
+        );
+
+        // Lone ESC flushes on Escape timeout so the Escape key still works.
+        assert!(parser.feed("\x1b").is_empty());
+        assert_eq!(
+            parser.flush(),
+            vec![AppearanceStreamChunk::Passthrough("\x1b".to_string())]
+        );
+
+        // An in-flight report prefix survives flush() until its terminator arrives.
+        assert!(parser.feed("\x1b]11;rgb:0000/0000/").is_empty());
+        assert!(parser.flush().is_empty());
+        assert_eq!(
+            parser.feed("0000\x07"),
+            vec![AppearanceStreamChunk::Report(
+                AppearanceReport::Osc11Background("rgb:0000/0000/0000".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn appearance_stream_parser_excludes_bracketed_paste_from_reports() {
+        use crate::theme::{AppearanceReport, TerminalAppearance};
+
+        let mut parser = AppearanceStreamParser::new();
+        let mut chunks = Vec::new();
+        for piece in [
+            "\x1b[200~\x1b[?997;2n\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[20",
+            "1~\x1b[?997;1n",
+        ] {
+            chunks.extend(parser.feed(piece));
+        }
+        assert!(!parser.in_bracketed_paste());
+        assert_eq!(
+            chunks,
+            vec![
+                AppearanceStreamChunk::Passthrough("\x1b[200~".to_string()),
+                AppearanceStreamChunk::Passthrough(
+                    "\x1b[?997;2n\x1b]11;rgb:ffff/ffff/ffff\x1b\\".to_string()
+                ),
+                AppearanceStreamChunk::Passthrough("\x1b[201~".to_string()),
+                AppearanceStreamChunk::Report(AppearanceReport::ColorScheme(
+                    TerminalAppearance::Dark
+                )),
+            ]
+        );
+    }
+
+    #[test]
+    fn sequence_guard_and_forward_route_appearance_reports_without_leaking_keys() {
+        use crate::theme::{AppearanceReport, TerminalAppearance};
+
+        let mut guard = SequenceGuard::default();
+        let now = Instant::now();
+        let mut outputs = Vec::new();
+        outputs.extend(guard.feed(key(KeyCode::Esc, KeyModifiers::NONE), now));
+        for ch in "[?997;2n".chars() {
+            outputs.extend(guard.feed(key(KeyCode::Char(ch), KeyModifiers::NONE), now));
+        }
+        outputs.push(GuardOutput::Event(Event::AppearanceReport(
+            crossterm::event::TerminalAppearanceReport::Mode2031(2),
+        )));
+        let forwarded = collect_forwarded(outputs);
+        assert_eq!(
+            forwarded,
+            vec![
+                ReaderInput::Appearance(AppearanceReport::ColorScheme(TerminalAppearance::Light)),
+                ReaderInput::Appearance(AppearanceReport::Mode2031(2)),
+            ]
+        );
     }
 }

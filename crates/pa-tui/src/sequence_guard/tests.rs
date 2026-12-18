@@ -59,7 +59,7 @@ fn reports(outputs: &[GuardOutput]) -> Vec<Report> {
         .filter_map(|out| match out {
             GuardOutput::Mouse(report) => Some(*report),
             GuardOutput::Event(Event::Mouse(mouse)) => mouse::from_crossterm(*mouse),
-            GuardOutput::Event(_) => None,
+            GuardOutput::Event(_) | GuardOutput::Appearance(_) => None,
         })
         .collect()
 }

@@ -768,6 +768,7 @@ impl SessionUi {
                 }
                 self.theme_override_applied = true;
                 self.pending_startup_theme = None;
+                crate::theme::set_auto_theme_active(value.trim() == crate::theme::AUTO_THEME_NAME);
                 let theme_ctx = self.resolved_theme_context();
                 let loaded = crate::app::load_theme_with_warning(value, &theme_ctx);
                 view.theme = loaded.theme;
@@ -1072,6 +1073,9 @@ impl SessionUi {
                 if let Some(name) = theme_name {
                     self.theme_override_applied = true;
                     self.pending_startup_theme = None;
+                    crate::theme::set_auto_theme_active(
+                        name.trim() == crate::theme::AUTO_THEME_NAME,
+                    );
                     let loaded = crate::app::load_theme_with_warning(&name, &theme_context);
                     view.theme = loaded.theme;
                     theme_warning = loaded.warning;

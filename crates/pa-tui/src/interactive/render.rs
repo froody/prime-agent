@@ -138,6 +138,9 @@ pub(super) fn spawn_session_reader(ui_tx: mpsc::UnboundedSender<UiInput>, exit_g
                 true
             }
         }
+        crate::input::ReaderInput::Appearance(report) => {
+            ui_tx.send(UiInput::Appearance(report)).is_ok()
+        }
         crate::input::ReaderInput::Event(event) => match event {
             crossterm::event::Event::Key(key) => {
                 exit_guard.observe_key(&key);
@@ -493,6 +496,10 @@ impl Renderer {
             crate::enhanced_keys::drain_for_handoff(&mut std::io::stdout());
         } else {
             crate::enhanced_keys::drain(&mut std::io::stdout());
+        }
+        // Disable DEC mode 2031 if we enabled it before leaving the surface on process exit.
+        if !preserve_alt_screen && self.is_terminal() {
+            crate::theme::disable_mode_2031_if_owned(&mut std::io::stdout());
         }
         // Tracking releases with the surface (disable written before leaving the alt screen).
         let _ = crate::mouse_tracking::disable(&mut std::io::stdout());

@@ -1154,6 +1154,9 @@ impl Renderer {
                             true
                         }
                     }
+                    crate::input::ReaderInput::Appearance(report) => {
+                        ui_tx.send(UiInput::Appearance(report)).is_ok()
+                    }
                     crate::input::ReaderInput::Event(event) => match event {
                         crossterm::event::Event::Key(key) => {
                             exit_guard.observe_key(&key);

@@ -586,6 +586,30 @@ pub enum Event {
     /// An resize event with new dimensions after resize (columns, rows).
     /// **Note** that resize events can occur in batches.
     Resize(u16, u16),
+    /// Prime Agent patch: a terminal appearance / color-scheme report
+    /// (DEC private mode 2031 DECRPM, DSR 997 color-scheme notification, or
+    /// OSC 11 background color reply).
+    AppearanceReport(TerminalAppearanceReport),
+}
+
+/// Prime Agent patch: decoded terminal appearance report carried on [`Event::AppearanceReport`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, PartialOrd, PartialEq, Eq, Clone, Copy, Hash)]
+pub enum TerminalAppearanceReport {
+    /// DECRPM reply for DEC private mode 2031 (`ESC [ ? 2031 ; <mode> $ y`).
+    Mode2031(u8),
+    /// DSR 997 dark-mode report (`ESC [ ? 997 ; 1 n`).
+    ColorSchemeDark,
+    /// DSR 997 light-mode report (`ESC [ ? 997 ; 2 n`).
+    ColorSchemeLight,
+    /// OSC 11 background RGB reply (`ESC ] 11 ; rgb:<r>/<g>/<b> ST|BEL`),
+    /// preserving each channel's parsed hex value and digit count (1..=4).
+    Osc11Rgb {
+        r: u16,
+        g: u16,
+        b: u16,
+        digits: [u8; 3],
+    },
 }
 
 /// Represents a mouse event.

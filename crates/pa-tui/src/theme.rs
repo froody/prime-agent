@@ -833,13 +833,348 @@ impl LoadedTheme {
     }
 }
 
-/// True when loading `name` needs the theme context's custom paths: built-ins
-/// and the empty fallback load without any I/O, so they never reach a package
-/// resolve.
+pub use crate::input::{AppearanceStreamChunk, AppearanceStreamParser};
+
+/// Theme setting name that tracks terminal light/dark appearance via DEC mode
+/// 2031 (`CSI ? 2031 $ p` / `CSI ? 997 ; 1|2 n`) with OSC 11 luminance and
+/// `COLORFGBG` fallbacks.
+pub const AUTO_THEME_NAME: &str = "auto";
+
+/// DECRQM query for DEC private mode 2031 (color-scheme change reporting).
+pub const PROBE_MODE_2031: &[u8] = b"\x1b[?2031$p";
+/// DECSET for private mode 2031 (enable live dark/light change notifications).
+pub const ENABLE_MODE_2031: &[u8] = b"\x1b[?2031h";
+/// DECRST for private mode 2031 (disable live dark/light change notifications).
+pub const DISABLE_MODE_2031: &[u8] = b"\x1b[?2031l";
+/// DSR 996 query for the terminal's current color scheme (`CSI ? 997 ; 1|2 n`).
+pub const QUERY_COLOR_SCHEME: &[u8] = b"\x1b[?996n";
+/// OSC 11 background-color query (`ESC ] 11 ; ? ST`).
+pub const QUERY_OSC_11: &[u8] = b"\x1b]11;?\x1b\\";
+
+/// Terminal background appearance detected via mode 2031, OSC 11, or `COLORFGBG`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TerminalAppearance {
+    Dark,
+    Light,
+}
+
+impl TerminalAppearance {
+    /// Built-in palette name corresponding to this terminal appearance.
+    #[must_use]
+    pub const fn builtin_theme_name(self) -> &'static str {
+        match self {
+            Self::Dark => "prime",
+            Self::Light => "light",
+        }
+    }
+}
+
+/// Decoded terminal appearance protocol report arriving on the input stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppearanceReport {
+    /// DECRPM response for DEC private mode 2031 (`CSI ? 2031 ; <mode> $ y`).
+    Mode2031(u8),
+    /// DSR 997 color-scheme report (`CSI ? 997 ; 1 n` Dark, `2 n` Light).
+    ColorScheme(TerminalAppearance),
+    /// OSC 11 background RGB payload (`rgb:<r>/<g>/<b>`, or whole OSC 11 reply).
+    Osc11Background(String),
+}
+
+impl From<crossterm::event::TerminalAppearanceReport> for AppearanceReport {
+    fn from(value: crossterm::event::TerminalAppearanceReport) -> Self {
+        match value {
+            crossterm::event::TerminalAppearanceReport::Mode2031(mode) => Self::Mode2031(mode),
+            crossterm::event::TerminalAppearanceReport::ColorSchemeDark => {
+                Self::ColorScheme(TerminalAppearance::Dark)
+            }
+            crossterm::event::TerminalAppearanceReport::ColorSchemeLight => {
+                Self::ColorScheme(TerminalAppearance::Light)
+            }
+            crossterm::event::TerminalAppearanceReport::Osc11Rgb { r, g, b, digits } => {
+                let fmt_chan = |v: u16, d: u8| match d {
+                    1 => format!("{v:01x}"),
+                    2 => format!("{v:02x}"),
+                    3 => format!("{v:03x}"),
+                    _ => format!("{v:04x}"),
+                };
+                Self::Osc11Background(format!(
+                    "rgb:{}/{}/{}",
+                    fmt_chan(r, digits[0]),
+                    fmt_chan(g, digits[1]),
+                    fmt_chan(b, digits[2])
+                ))
+            }
+        }
+    }
+}
+
+/// Decode an OSC 11 RGB reply (`rgb:<r>/<g>/<b>`, optionally wrapped in
+/// `ESC ] 11 ; ... BEL|ST`) into [`TerminalAppearance`] using Rec. 709 relative
+/// luminance (`0.2126*r + 0.7152*g + 0.0722*b > 0.5`).
+#[must_use]
+pub fn parse_osc11_appearance(reply: &str) -> Option<TerminalAppearance> {
+    let trimmed = reply.strip_prefix("\x1b]11;").unwrap_or(reply);
+    let trimmed = trimmed
+        .strip_suffix("\x1b\\")
+        .or_else(|| trimmed.strip_suffix('\x07'))
+        .unwrap_or(trimmed);
+    let rgb = trimmed.strip_prefix("rgb:")?;
+    let mut parts = rgb.split('/');
+    let (Some(r_hex), Some(g_hex), Some(b_hex), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let normalize = |hex: &str| -> Option<f64> {
+        if hex.is_empty() || hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let val = u32::from_str_radix(hex, 16).ok()?;
+        let max = (1u32 << (4 * hex.len())) - 1;
+        Some(f64::from(val) / f64::from(max))
+    };
+    let (r, g, b) = (normalize(r_hex)?, normalize(g_hex)?, normalize(b_hex)?);
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luminance > 0.5 {
+        Some(TerminalAppearance::Light)
+    } else {
+        Some(TerminalAppearance::Dark)
+    }
+}
+
+/// Synchronous zero-latency fallback using the `COLORFGBG` environment format
+/// (`fg;bg` or `fg;...;bg`, where background indices 7 and 15 indicate light).
+#[must_use]
+pub fn parse_colorfgbg_appearance(value: &str) -> Option<TerminalAppearance> {
+    let bg: u8 = value.rsplit(';').next()?.trim().parse().ok()?;
+    Some(if matches!(bg, 7 | 15) {
+        TerminalAppearance::Light
+    } else {
+        TerminalAppearance::Dark
+    })
+}
+
+/// Read `COLORFGBG` without blocking or performing terminal I/O; defaults to Dark.
+#[must_use]
+pub fn detect_env_appearance() -> TerminalAppearance {
+    std::env::var("COLORFGBG")
+        .ok()
+        .as_deref()
+        .and_then(parse_colorfgbg_appearance)
+        .unwrap_or(TerminalAppearance::Dark)
+}
+
+/// Pure, non-blocking state machine for negotiating DEC private mode 2031
+/// color-scheme reporting with OSC 11 background-color fallback.
+#[derive(Debug, Default)]
+pub struct TerminalThemeNegotiator {
+    auto: bool,
+    initial_mode_2031: Option<u8>,
+    owns_mode_2031: bool,
+    osc11_queried: bool,
+    has_mode_2031_scheme: bool,
+    detected: Option<TerminalAppearance>,
+}
+
+impl TerminalThemeNegotiator {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn is_auto(&self) -> bool {
+        self.auto
+    }
+
+    #[must_use]
+    pub fn owns_mode_2031(&self) -> bool {
+        self.owns_mode_2031
+    }
+
+    #[must_use]
+    pub fn detected(&self) -> Option<TerminalAppearance> {
+        self.detected
+    }
+
+    /// Enable or disable `"auto"` theme tracking, returning escape sequences
+    /// to write fire-and-forget to the terminal.
+    pub fn set_auto(&mut self, enabled: bool) -> Vec<&'static [u8]> {
+        if self.auto == enabled {
+            return Vec::new();
+        }
+        self.auto = enabled;
+        if enabled {
+            match self.initial_mode_2031 {
+                None => {
+                    // Fire both DECRQM 2031 and OSC 11 together without waiting:
+                    // terminals supporting 2031 answer DECRQM and upgrade to live
+                    // notifications; older terminals silently ignore DECRQM and
+                    // still answer OSC 11.
+                    self.osc11_queried = true;
+                    vec![PROBE_MODE_2031, QUERY_OSC_11]
+                }
+                Some(1..=3) => self.subscribe_mode_2031(),
+                Some(_) => {
+                    self.osc11_queried = true;
+                    vec![QUERY_OSC_11]
+                }
+            }
+        } else if self.owns_mode_2031 {
+            self.owns_mode_2031 = false;
+            vec![DISABLE_MODE_2031]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn subscribe_mode_2031(&mut self) -> Vec<&'static [u8]> {
+        if !self.auto {
+            return Vec::new();
+        }
+        let mut writes = Vec::new();
+        if self.initial_mode_2031 == Some(2) && !self.owns_mode_2031 {
+            self.owns_mode_2031 = true;
+            writes.push(ENABLE_MODE_2031);
+        }
+        if matches!(self.initial_mode_2031, Some(1..=3)) {
+            writes.push(QUERY_COLOR_SCHEME);
+        }
+        writes
+    }
+
+    /// Consume one parsed appearance report from the terminal input stream.
+    /// Returns an optional appearance update (when `"auto"` is active) and any
+    /// follow-up escape bytes to write fire-and-forget.
+    pub fn handle_report(
+        &mut self,
+        report: &AppearanceReport,
+    ) -> (Option<TerminalAppearance>, Vec<&'static [u8]>) {
+        match report {
+            AppearanceReport::Mode2031(mode) => {
+                if self.initial_mode_2031.is_none() {
+                    self.initial_mode_2031 = Some(*mode);
+                    if self.auto {
+                        if matches!(mode, 1..=3) {
+                            return (None, self.subscribe_mode_2031());
+                        }
+                        if !self.osc11_queried {
+                            self.osc11_queried = true;
+                            return (None, vec![QUERY_OSC_11]);
+                        }
+                    }
+                }
+                (None, Vec::new())
+            }
+            AppearanceReport::ColorScheme(appearance) => {
+                self.has_mode_2031_scheme = true;
+                self.detected = Some(*appearance);
+                let applied = self.auto.then_some(*appearance);
+                (applied, Vec::new())
+            }
+            AppearanceReport::Osc11Background(payload) => {
+                let Some(appearance) = parse_osc11_appearance(payload) else {
+                    return (None, Vec::new());
+                };
+                if self.has_mode_2031_scheme {
+                    return (None, Vec::new());
+                }
+                self.detected = Some(appearance);
+                let applied = self.auto.then_some(appearance);
+                (applied, Vec::new())
+            }
+        }
+    }
+
+    /// Release mode 2031 on teardown if we enabled it.
+    pub fn teardown(&mut self) -> Vec<&'static [u8]> {
+        self.set_auto(false)
+    }
+}
+
+static THEME_NEGOTIATOR: std::sync::Mutex<TerminalThemeNegotiator> =
+    std::sync::Mutex::new(TerminalThemeNegotiator {
+        auto: false,
+        initial_mode_2031: None,
+        owns_mode_2031: false,
+        osc11_queried: false,
+        has_mode_2031_scheme: false,
+        detected: None,
+    });
+
+fn write_probe_bytes(writes: &[&[u8]]) {
+    use std::io::{IsTerminal, Write};
+    if writes.is_empty() {
+        return;
+    }
+    let mut out = std::io::stdout();
+    if !out.is_terminal() {
+        return;
+    }
+    for bytes in writes {
+        let _ = out.write_all(bytes);
+    }
+    let _ = out.flush();
+}
+
+/// Enable or disable fire-and-forget terminal theme auto-detection.
+/// Never blocks waiting for a terminal reply.
+pub(crate) fn set_auto_theme_active(enabled: bool) {
+    let writes = {
+        let mut guard = THEME_NEGOTIATOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.set_auto(enabled)
+    };
+    write_probe_bytes(&writes);
+}
+
+/// Feed one terminal appearance report into the process-wide negotiator.
+/// Returns `Some(appearance)` when `"auto"` is active and the theme should update.
+pub(crate) fn observe_appearance_report(report: &AppearanceReport) -> Option<TerminalAppearance> {
+    let (appearance, writes) = {
+        let mut guard = THEME_NEGOTIATOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.handle_report(report)
+    };
+    write_probe_bytes(&writes);
+    appearance
+}
+
+/// Disable DEC private mode 2031 on exit only if we enabled it.
+pub(crate) fn disable_mode_2031_if_owned(out: &mut impl std::io::Write) {
+    let writes = {
+        let mut guard = THEME_NEGOTIATOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.teardown()
+    };
+    for bytes in writes {
+        let _ = out.write_all(bytes);
+    }
+}
+
+/// Resolve the active appearance for `"auto"` synchronously (zero I/O):
+/// last negotiated terminal report, else `COLORFGBG`, else Dark (`prime`).
+#[must_use]
+pub fn current_auto_appearance() -> TerminalAppearance {
+    let detected = THEME_NEGOTIATOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .detected();
+    detected.unwrap_or_else(detect_env_appearance)
+}
+
+/// True when loading `name` needs the theme context's custom paths: built-ins,
+/// `"auto"`, and the empty fallback load without any I/O, so they never reach a
+/// package resolve.
 #[must_use]
 pub fn theme_name_needs_context(name: &str) -> bool {
     let trimmed = name.trim();
-    !trimmed.is_empty() && !pa_types::themes::BUILTIN_THEME_NAMES.contains(&trimmed)
+    !trimmed.is_empty()
+        && trimmed != AUTO_THEME_NAME
+        && !pa_types::themes::BUILTIN_THEME_NAMES.contains(&trimmed)
 }
 
 /// The selectable name of a discovered theme file: its stem, matching the TS
@@ -900,13 +1235,14 @@ fn discover_custom_themes(
     found
 }
 
-/// All selectable theme names: built-ins followed by discovered custom themes.
+/// All selectable theme names: built-ins, `"auto"`, followed by discovered custom themes.
 #[must_use]
 pub fn available_theme_names(ctx: &ThemeLoadContext) -> Vec<String> {
     let mut names: Vec<String> = pa_types::themes::BUILTIN_THEME_NAMES
         .iter()
         .map(ToString::to_string)
         .collect();
+    names.push(AUTO_THEME_NAME.to_string());
     for custom in discover_custom_themes(ctx).into_keys() {
         if !names.iter().any(|existing| existing == &custom) {
             names.push(custom);
@@ -915,7 +1251,7 @@ pub fn available_theme_names(ctx: &ThemeLoadContext) -> Vec<String> {
     names
 }
 
-/// Resolve `name` against built-in themes and discovered custom themes.
+/// Resolve `name` against built-in themes, `"auto"`, and discovered custom themes.
 /// Unknown or unreadable theme names fall back to `"prime"` with a warning.
 #[must_use]
 pub fn load_theme_with_context(name: &str, mode: ColorMode, ctx: &ThemeLoadContext) -> LoadedTheme {
@@ -923,6 +1259,13 @@ pub fn load_theme_with_context(name: &str, mode: ColorMode, ctx: &ThemeLoadConte
     if trimmed.is_empty() {
         return LoadedTheme {
             theme: Theme::builtin("prime", mode),
+            warning: None,
+        };
+    }
+    if trimmed == AUTO_THEME_NAME {
+        let resolved = current_auto_appearance().builtin_theme_name();
+        return LoadedTheme {
+            theme: Theme::builtin(resolved, mode),
             warning: None,
         };
     }
@@ -1398,5 +1741,110 @@ mod tests {
             loaded.theme.fg_style(ThemeColor::Text).fg,
             Some(Color::Rgb(0x11, 0x22, 0x33))
         );
+    }
+
+    #[test]
+    fn osc11_luminance_classifies_dark_light_and_channel_widths() {
+        assert_eq!(
+            parse_osc11_appearance("rgb:0000/0000/0000"),
+            Some(TerminalAppearance::Dark)
+        );
+        assert_eq!(
+            parse_osc11_appearance("rgb:ffff/ffff/ffff"),
+            Some(TerminalAppearance::Light)
+        );
+        assert_eq!(
+            parse_osc11_appearance("\x1b]11;rgb:f/f/f\x07"),
+            Some(TerminalAppearance::Light)
+        );
+        assert_eq!(
+            parse_osc11_appearance("\x1b]11;rgb:1e/1e/2e\x1b\\"),
+            Some(TerminalAppearance::Dark)
+        );
+        assert_eq!(
+            parse_osc11_appearance("rgb:fff/fff/000"),
+            Some(TerminalAppearance::Light)
+        );
+        assert_eq!(
+            parse_osc11_appearance("rgb:00/00/ff"),
+            Some(TerminalAppearance::Dark)
+        );
+        assert_eq!(parse_osc11_appearance("rgb:zzzz/0000/0000"), None);
+        assert_eq!(parse_osc11_appearance("rgb:12345/0000/0000"), None);
+        assert_eq!(parse_osc11_appearance("#ffffff"), None);
+    }
+
+    #[test]
+    fn colorfgbg_fallback_maps_light_and_dark_indices() {
+        assert_eq!(
+            parse_colorfgbg_appearance("0;15"),
+            Some(TerminalAppearance::Light)
+        );
+        assert_eq!(
+            parse_colorfgbg_appearance("default;default;7"),
+            Some(TerminalAppearance::Light)
+        );
+        assert_eq!(
+            parse_colorfgbg_appearance("15;0"),
+            Some(TerminalAppearance::Dark)
+        );
+        assert_eq!(parse_colorfgbg_appearance("invalid"), None);
+    }
+
+    #[test]
+    fn negotiator_probes_mode_2031_enables_live_updates_and_disables_only_when_owned() {
+        // Mode 2 (supported, currently reset): enables 2031h, queries 996n, and disables on teardown.
+        let mut neg = TerminalThemeNegotiator::new();
+        let initial = neg.set_auto(true);
+        assert_eq!(initial, vec![PROBE_MODE_2031, QUERY_OSC_11]);
+
+        let (applied, writes) = neg.handle_report(&AppearanceReport::Mode2031(2));
+        assert_eq!(applied, None);
+        assert_eq!(writes, vec![ENABLE_MODE_2031, QUERY_COLOR_SCHEME]);
+        assert!(neg.owns_mode_2031());
+
+        // Live dark -> light -> dark updates arrive via DSR 997.
+        let (applied, writes) =
+            neg.handle_report(&AppearanceReport::ColorScheme(TerminalAppearance::Light));
+        assert_eq!(applied, Some(TerminalAppearance::Light));
+        assert!(writes.is_empty());
+
+        // Stale OSC 11 reply arriving after authoritative mode 2031 scheme is ignored.
+        let (applied, _) = neg.handle_report(&AppearanceReport::Osc11Background(
+            "rgb:0000/0000/0000".to_string(),
+        ));
+        assert_eq!(applied, None);
+
+        assert_eq!(neg.teardown(), vec![DISABLE_MODE_2031]);
+        assert!(!neg.owns_mode_2031());
+        assert!(neg.teardown().is_empty());
+
+        // Mode 1 (already enabled externally): queries 996n, never writes 2031l on teardown.
+        let mut external = TerminalThemeNegotiator::new();
+        let _ = external.set_auto(true);
+        let (_, writes) = external.handle_report(&AppearanceReport::Mode2031(1));
+        assert_eq!(writes, vec![QUERY_COLOR_SCHEME]);
+        assert!(!external.owns_mode_2031());
+        assert!(external.teardown().is_empty());
+
+        // Mode 0 (unsupported): accepts OSC 11 background luminance fallback.
+        let mut fallback = TerminalThemeNegotiator::new();
+        let _ = fallback.set_auto(true);
+        let (_, writes) = fallback.handle_report(&AppearanceReport::Mode2031(0));
+        assert!(writes.is_empty());
+        let (applied, _) = fallback.handle_report(&AppearanceReport::Osc11Background(
+            "rgb:f8f8/f8f8/f8f8".to_string(),
+        ));
+        assert_eq!(applied, Some(TerminalAppearance::Light));
+    }
+
+    #[test]
+    fn auto_theme_loads_synchronously_without_context_and_appears_in_available_names() {
+        assert!(!theme_name_needs_context(AUTO_THEME_NAME));
+        let empty = ThemeLoadContext::default();
+        let available = available_theme_names(&empty);
+        assert!(available.contains(&AUTO_THEME_NAME.to_string()));
+        let loaded = load_theme_with_context(AUTO_THEME_NAME, ColorMode::TrueColor, &empty);
+        assert!(loaded.warning.is_none());
     }
 }

@@ -131,3 +131,7 @@ loops (`src/event/source/unix/mio.rs` and `src/event/source/unix/tty.rs`) feed i
 sequence's raw bytes. Run its tests like the poll test above:
 `TERM=xterm-256color cargo test --features event-stream --lib -- kitty_printable_dedup` and
 `TERM=xterm-256color cargo test --features event-stream --lib -- parser_dedups_kitty_twins`.
+
+# DEC mode 2031, DSR 997, and OSC 11 terminal appearance reports (2026-12-18)
+
+`src/event/sys/unix/parse.rs` parses DEC private mode 2031 DECRPM replies (`ESC [ ? 2031 ; <mode> $ y`), DSR 997 color-scheme notifications (`ESC [ ? 997 ; 1 n` / `2 n`), and OSC 11 background RGB replies (`ESC ] 11 ; rgb:<r>/<g>/<b> ST|BEL`) into `Event::AppearanceReport(TerminalAppearanceReport)` so live OS dark/light updates and non-blocking OSC 11 fallbacks arrive cleanly on the input stream without leaking as keystrokes. Bracketed pastes (`ESC [ 200 ~ ... ESC [ 201 ~`) continue to match ahead of inner escape parsing, so pasted escape reports remain literal paste text.

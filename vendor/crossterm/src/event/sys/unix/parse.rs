@@ -3,6 +3,7 @@ use std::io;
 use crate::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, KeyboardEnhancementFlags,
     MediaKeyCode, ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
+    TerminalAppearanceReport,
 };
 
 use super::super::super::InternalEvent;
@@ -74,7 +75,7 @@ pub(crate) fn parse_event(
                         }
                     }
                     b'[' => parse_csi(buffer),
-                    b']' => parse_osc_program_status_reply(buffer, input_available),
+                    b']' => parse_osc_reply(buffer, input_available),
                     b'\x1B' => Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))),
                     _ => parse_event(&buffer[1..], input_available).map(|event_option| {
                         event_option.map(|event| {
@@ -181,6 +182,8 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
         b'?' => match buffer[buffer.len() - 1] {
             b'u' => return parse_csi_keyboard_enhancement_flags(buffer),
             b'c' => return parse_csi_primary_device_attributes(buffer),
+            b'y' => return parse_csi_decrpm_mode_2031(buffer),
+            b'n' => return parse_csi_color_scheme_report(buffer),
             _ => None,
         },
         b'0'..=b'9' => {
@@ -216,37 +219,41 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
 
 /// Prime Agent patch: the OSC 7501 detection reply's fixed head.
 const PROGRAM_STATUS_REPLY_HEAD: &[u8] = b"\x1B]7501;";
+/// Prime Agent patch: the OSC 11 background color reply's fixed head.
+const OSC11_REPLY_HEAD: &[u8] = b"\x1B]11;";
 /// The protocol's cap on a whole sequence, OSC through ST: a reply that never
 /// terminates is dropped instead of swallowing the keys typed after it.
 const PROGRAM_STATUS_SEQUENCE_MAX: usize = 4096;
+/// Bound on an OSC 11 background color reply before dropping an unterminated sequence.
+const OSC11_SEQUENCE_MAX: usize = 256;
 
-/// Prime Agent patch: the OSC 7501 (Program Status Protocol) detection reply
-/// `ESC ] 7501 ; ? [: key=value]* ST`, with ST as `ESC \` or BEL.
-/// Unrecognized pairs are ignored and whitespace around keys and values is
-/// removed (the protocol's syntax). Any other `ESC ]` stays upstream's Alt+]
-/// key.
-fn parse_osc_program_status_reply(
+/// Prime Agent patch: parse supported OSC replies (`OSC 7501` Program Status
+/// Protocol feature detection and `OSC 11` background color reply), with ST
+/// as `ESC \` or BEL. Any other `ESC ]` stays upstream's Alt+] key.
+fn parse_osc_reply(
     buffer: &[u8],
     input_available: bool,
 ) -> io::Result<Option<InternalEvent>> {
     assert!(buffer.starts_with(&[b'\x1B', b']'])); // ESC ]
 
-    if buffer.len() <= PROGRAM_STATUS_REPLY_HEAD.len() {
-        if PROGRAM_STATUS_REPLY_HEAD.starts_with(buffer) && (buffer.len() > 2 || input_available)
-        {
-            return Ok(None);
-        }
-        return Ok(Some(InternalEvent::Event(Event::Key(KeyEvent::new(
-            KeyCode::Char(']'),
-            KeyModifiers::ALT,
-        )))));
+    if buffer.starts_with(OSC11_REPLY_HEAD) {
+        return parse_osc11_background_reply(buffer);
     }
-    if !buffer.starts_with(PROGRAM_STATUS_REPLY_HEAD) {
-        return Ok(Some(InternalEvent::Event(Event::Key(KeyEvent::new(
-            KeyCode::Char(']'),
-            KeyModifiers::ALT,
-        )))));
+    if buffer.starts_with(PROGRAM_STATUS_REPLY_HEAD) {
+        return parse_osc_program_status_body(buffer);
     }
+    let could_be_known_head =
+        PROGRAM_STATUS_REPLY_HEAD.starts_with(buffer) || OSC11_REPLY_HEAD.starts_with(buffer);
+    if could_be_known_head && (buffer.len() > 2 || input_available) {
+        return Ok(None);
+    }
+    Ok(Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+        KeyCode::Char(']'),
+        KeyModifiers::ALT,
+    )))))
+}
+
+fn parse_osc_program_status_body(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
     if buffer.len() > PROGRAM_STATUS_SEQUENCE_MAX {
         return Err(could_not_parse_event_error());
     }
@@ -284,6 +291,80 @@ fn parse_osc_program_status_reply(
         }
     }
     Ok(Some(InternalEvent::ProgramStatusSupport(support)))
+}
+
+fn parse_osc11_background_reply(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
+    if buffer.len() > OSC11_SEQUENCE_MAX {
+        return Err(could_not_parse_event_error());
+    }
+    let body = match &buffer[OSC11_REPLY_HEAD.len()..] {
+        [body @ .., b'\x07'] | [body @ .., b'\x1B', b'\\'] => body,
+        [.., b'\x1B'] => return Ok(None),
+        [.., b'\x1B', _] => return Err(could_not_parse_event_error()),
+        _ => return Ok(None),
+    };
+    let body = std::str::from_utf8(body).map_err(|_| could_not_parse_event_error())?;
+    let rgb = body
+        .strip_prefix("rgb:")
+        .ok_or_else(could_not_parse_event_error)?;
+    let mut parts = rgb.split('/');
+    let (Some(r_hex), Some(g_hex), Some(b_hex), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(could_not_parse_event_error());
+    };
+    let parse_chan = |hex: &str| -> io::Result<(u16, u8)> {
+        if hex.is_empty() || hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(could_not_parse_event_error());
+        }
+        let val = u16::from_str_radix(hex, 16).map_err(|_| could_not_parse_event_error())?;
+        Ok((val, hex.len() as u8))
+    };
+    let (r, rd) = parse_chan(r_hex)?;
+    let (g, gd) = parse_chan(g_hex)?;
+    let (b, bd) = parse_chan(b_hex)?;
+    Ok(Some(InternalEvent::Event(Event::AppearanceReport(
+        TerminalAppearanceReport::Osc11Rgb {
+            r,
+            g,
+            b,
+            digits: [rd, gd, bd],
+        },
+    ))))
+}
+
+/// Prime Agent patch: DECRPM reply for DEC private mode 2031 (`ESC [ ? 2031 ; <mode> $ y`).
+fn parse_csi_decrpm_mode_2031(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
+    assert!(buffer.starts_with(&[b'\x1B', b'[', b'?']));
+    assert!(buffer.ends_with(&[b'y']));
+    let inner = buffer
+        .strip_prefix(b"\x1B[?2031;")
+        .and_then(|rest| rest.strip_suffix(b"$y"))
+        .ok_or_else(could_not_parse_event_error)?;
+    let text = std::str::from_utf8(inner).map_err(|_| could_not_parse_event_error())?;
+    let first = text.split(';').next().unwrap_or("");
+    let mode = first
+        .parse::<u8>()
+        .map_err(|_| could_not_parse_event_error())?;
+    Ok(Some(InternalEvent::Event(Event::AppearanceReport(
+        TerminalAppearanceReport::Mode2031(mode),
+    ))))
+}
+
+/// Prime Agent patch: DSR 997 color-scheme report (`ESC [ ? 997 ; 1 n` dark, `2 n` light).
+fn parse_csi_color_scheme_report(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
+    assert!(buffer.starts_with(&[b'\x1B', b'[', b'?']));
+    assert!(buffer.ends_with(&[b'n']));
+    let inner = buffer
+        .strip_prefix(b"\x1B[?997;")
+        .and_then(|rest| rest.strip_suffix(b"n"))
+        .ok_or_else(could_not_parse_event_error)?;
+    let report = match inner {
+        b"1" => TerminalAppearanceReport::ColorSchemeDark,
+        b"2" => TerminalAppearanceReport::ColorSchemeLight,
+        _ => return Err(could_not_parse_event_error()),
+    };
+    Ok(Some(InternalEvent::Event(Event::AppearanceReport(report))))
 }
 
 pub(crate) fn next_parsed<T>(iter: &mut dyn Iterator<Item = &str>) -> io::Result<T>

@@ -343,6 +343,12 @@ async fn run_interactive_surface(
             crate::app::draw(renderer, &mut view)?;
         }
     }
+    // Fire-and-forget terminal appearance probe AFTER first paint (never blocks
+    // rendering): when `"auto"` is configured, probe DEC mode 2031 + OSC 11 and
+    // apply the resolved palette live when the terminal's reply arrives.
+    if !headless {
+        crate::theme::set_auto_theme_active(theme_name.trim() == crate::theme::AUTO_THEME_NAME);
+    }
     // The startup open (TS `runAgentsViewLoop` -> `openAgentsViewSession`,
     // TS #2391): an agents-view open that lands while the daemon prepares an
     // update restart waits through the restart window (bounded, 500ms retry
@@ -612,6 +618,17 @@ async fn run_interactive_surface(
                                 view.set_terminal_rows(height);
                             }
                             opening_dirty = true;
+                        }
+                        UiInput::Appearance(report) => {
+                            if let Some(appearance) =
+                                crate::theme::observe_appearance_report(&report)
+                            {
+                                view.theme = crate::theme::Theme::builtin(
+                                    appearance.builtin_theme_name(),
+                                    crate::theme::detect_color_mode(),
+                                );
+                                opening_dirty = true;
+                            }
                         }
                         // A write boundary carries no input: the echo continues, and queued
                         // typed-ahead materializes on the run loop's tick after the open.
@@ -1291,6 +1308,15 @@ async fn run_interactive_surface(
                         session.stop_selection_auto_scroll();
                         if let Ok((_width, height)) = crossterm::terminal::size() {
                             view.set_terminal_rows(height);
+                        }
+                    }
+                    UiInput::Appearance(report) => {
+                        if let Some(appearance) = crate::theme::observe_appearance_report(&report) {
+                            view.theme = crate::theme::Theme::builtin(
+                                appearance.builtin_theme_name(),
+                                crate::theme::detect_color_mode(),
+                            );
+                            session.dirty = true;
                         }
                     }
                     UiInput::WaitIdle { .. } | UiInput::SubmitAndSettle { .. } => {

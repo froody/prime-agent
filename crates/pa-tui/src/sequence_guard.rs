@@ -21,6 +21,7 @@ pub(crate) const HOLD: Duration = Duration::from_millis(10);
 pub(crate) enum GuardOutput {
     Event(Event),
     Mouse(Report),
+    Appearance(crate::theme::AppearanceReport),
 }
 
 /// One held `ESC` and the sequence reassembled behind it, if any.
@@ -239,6 +240,9 @@ fn classify(pending: &PendingEscape) -> Vec<GuardOutput> {
     // one must decode the same way — the key classifier below would drop it.
     if bytes.starts_with(b"\x1b[") && bytes.ends_with(b"M") {
         return decode_rxvt_report(bytes);
+    }
+    if let Some(report) = crate::input::parse_appearance_sequence(bytes) {
+        return vec![GuardOutput::Appearance(report)];
     }
     if let Some(event) = classify_key(bytes, pending.first.as_ref()) {
         return vec![GuardOutput::Event(event)];

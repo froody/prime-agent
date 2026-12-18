@@ -72,6 +72,7 @@ pub(crate) fn restore_terminal() {
     crate::input::request_reader_stop();
     if out.is_terminal() {
         crate::enhanced_keys::drain_for_exit(&mut out);
+        crate::theme::disable_mode_2031_if_owned(&mut out);
         let _ = crate::mouse_tracking::disable(&mut out);
         let _ = crate::enhanced_keys::disable(&mut out);
         // The unconditional leave: the restore must not trust the ownership flag
