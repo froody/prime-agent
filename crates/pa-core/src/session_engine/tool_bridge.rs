@@ -137,6 +137,94 @@ pub fn bridge_tool(definition: ToolDefinition) -> Arc<dyn AgentTool> {
     Arc::new(ToolDefinitionBridge::new(definition))
 }
 
+struct KeepaliveTool {
+    inner: Arc<dyn AgentTool>,
+    keepalive: super::cache_keepalive::ToolKeepaliveController,
+}
+
+struct DisarmOnDrop {
+    guard: Arc<std::sync::Mutex<Option<super::cache_keepalive::ToolKeepaliveGuard>>>,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DisarmOnDrop {
+    fn drop(&mut self) {
+        self.watcher.abort();
+        let _ = self
+            .guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
+
+impl AgentTool for KeepaliveTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+
+    fn parameters(&self) -> &serde_json::Value {
+        self.inner.parameters()
+    }
+
+    fn label(&self) -> &str {
+        self.inner.label()
+    }
+
+    fn prepare_arguments(&self, args: &serde_json::Value) -> Option<serde_json::Value> {
+        self.inner.prepare_arguments(args)
+    }
+
+    fn accepts_alias(&self, name: &str) -> bool {
+        self.inner.accepts_alias(name)
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        tool_call_id: String,
+        params: serde_json::Value,
+        signal: AbortSignal,
+        on_update: AgentToolUpdateCallback,
+    ) -> pa_agent::BoxFut<'static, anyhow::Result<AgentToolResult>> {
+        let inner = Arc::clone(&self.inner);
+        let keepalive = self.keepalive.clone();
+        Box::pin(async move {
+            let guard = Arc::new(std::sync::Mutex::new(Some(keepalive.arm_tool())));
+            let watcher = {
+                let guard = Arc::clone(&guard);
+                let signal = signal.clone();
+                tokio::spawn(async move {
+                    signal.aborted().await;
+                    let _ = guard
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                })
+            };
+            let _disarm = DisarmOnDrop { guard, watcher };
+            inner.execute(tool_call_id, params, signal, on_update).await
+        })
+    }
+
+    fn execution_mode(&self) -> Option<LoopToolExecutionMode> {
+        self.inner.execution_mode()
+    }
+}
+
+/// Arm in-flight prompt-cache keepalive while `inner` executes, disarming
+/// immediately when execution completes, errors, or cancels.
+#[must_use]
+pub fn wrap_tool_with_keepalive(
+    inner: Arc<dyn AgentTool>,
+    keepalive: super::cache_keepalive::ToolKeepaliveController,
+) -> Arc<dyn AgentTool> {
+    Arc::new(KeepaliveTool { inner, keepalive })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

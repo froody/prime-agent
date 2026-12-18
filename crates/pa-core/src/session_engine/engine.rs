@@ -924,7 +924,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // pings re-send a finished request, so they skip the loop's per-request
     // timing and semantic-edge ids, and bill as `model_usage` rows.
     let keepalive_store = std::sync::Arc::clone(&wiring.usage_store);
-    let stream_fn = super::cache_keepalive::wrap_stream_fn(
+    let (stream_fn, tool_keepalive) = super::cache_keepalive::wrap_stream_fn(
         std::sync::Arc::new(move || keepalive_settings.reopen().get_prompt_cache_keepalive()),
         std::sync::Arc::new(move |usage| {
             let store = std::sync::Arc::clone(&keepalive_store);
@@ -937,6 +937,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         }),
         stream_fn,
     );
+    let tools: Vec<Arc<dyn pa_agent::types::AgentTool>> = tools
+        .into_iter()
+        .map(|tool| super::tool_bridge::wrap_tool_with_keepalive(tool, tool_keepalive.clone()))
+        .collect();
     let timing_stream_fn = super::request_timing::instrument_stream_fn(
         std::sync::Arc::clone(&request_timing_wiring),
         super::cache_retention::wrap_stream_fn(cache_retention_settings, stream_fn),

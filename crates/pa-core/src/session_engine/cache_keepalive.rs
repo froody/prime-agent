@@ -1,24 +1,32 @@
-//! Prompt-cache keepalive: once a session's turn ends and it goes idle, one
-//! ping re-sends the last request with long cache retention, so the prompt
-//! cache an Anthropic-style provider holds for 5 minutes stays for an hour.
-//!
-//! The ping costs a cache read of the prompt; a user who returns after the
-//! 5-minute window would otherwise pay a full cache write. Requests after the
-//! ping keep the default retention: re-marking an already-cached prefix with
-//! the long TTL reads it without a new write.
+//! Prompt-cache keepalive:
+//! - Once a session's turn ends and it goes idle, one ping re-sends the last
+//!   request with long cache retention, so the prompt cache an Anthropic-style
+//!   provider holds for 5 minutes stays for an hour.
+//! - While a tool call runs after a `ToolUse` reply, periodic pings every 240s
+//!   refresh the 5-minute cache at the read rate while cumulative ping spend
+//!   stays below the write-minus-read break-even ceiling, aborting immediately
+//!   when the tool completes or cancels.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pa_agent::abort::{AbortController, AbortSignal};
 use pa_agent::stream::{
     AssistantMessageEvent, LlmContext, ModelStream, StreamFn, StreamRequestOptions,
 };
 use pa_agent::types::{AssistantMessage, CacheRetention, Model, StopReason, Usage};
+use tokio::time::Instant;
 
 use super::model_usage::ModelUsage;
 
-/// Idle time after an end-of-turn reply before the ping, inside the 5-minute window.
+/// Idle time after an end-of-turn reply before the long-retention ping, inside the 5-minute window.
 const PING_DELAY: Duration = Duration::from_secs(270);
+/// Cadence between in-flight tool-call keepalive refreshes, inside Anthropic's 5-minute TTL.
+const TOOL_PING_INTERVAL: Duration = Duration::from_secs(240);
+/// Provider 5-minute prompt-cache TTL: once elapsed, refreshing would pay a new cache write.
+const CACHE_TTL: Duration = Duration::from_secs(300);
+/// Hard cap on keepalive refreshes during a single tool-use episode.
+const MAX_TOOL_PINGS: usize = 200;
 /// Prompts smaller than this save too little to be worth a ping.
 const MIN_CACHED_TOKENS: u64 = 20_000;
 /// The ping must cost at most this fraction of the input price per token, so a
@@ -34,25 +42,131 @@ pub type RecordPing = Arc<dyn Fn(ModelUsage) + Send + Sync>;
 /// Read live per ping, so a settings change applies to a running session.
 pub type KeepaliveEnabled = Arc<dyn Fn() -> bool + Send + Sync>;
 
+#[derive(Clone)]
 struct LastRequest {
     model: Model,
     context: LlmContext,
     options: StreamRequestOptions,
 }
 
-/// One session's ping schedule: every request cancels the pending ping, and a
-/// qualifying end-of-turn reply schedules the next one.
+struct ActiveToolKeepalive {
+    abort: AbortController,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveToolKeepalive {
+    fn abort_now(self) {
+        self.abort.abort();
+        self.handle.abort();
+    }
+}
+
+struct ToolKeepaliveTarget {
+    generation: u64,
+    last: LastRequest,
+    cache_t0: Instant,
+    spent_usd: f64,
+    ping_cost_usd: f64,
+    break_even_ceiling_usd: f64,
+    pings_sent: usize,
+}
+
+/// One session's ping schedule: every request cancels the pending idle ping and
+/// any active tool keepalive; a qualifying end-of-turn reply schedules one idle
+/// promotion ping, and a qualifying `ToolUse` reply arms periodic refreshes
+/// while tools are actively executing.
 struct Schedule {
     generation: u64,
-    pending: Option<tokio::task::JoinHandle<()>>,
+    idle_pending: Option<tokio::task::JoinHandle<()>>,
+    active_tools: usize,
+    tool_target: Option<ToolKeepaliveTarget>,
+    tool_task: Option<ActiveToolKeepalive>,
 }
 
 impl Drop for Schedule {
     fn drop(&mut self) {
-        if let Some(pending) = self.pending.take() {
+        if let Some(pending) = self.idle_pending.take() {
             pending.abort();
         }
+        if let Some(task) = self.tool_task.take() {
+            task.abort_now();
+        }
     }
+}
+
+struct KeepaliveShared {
+    enabled: KeepaliveEnabled,
+    record: RecordPing,
+    inner: StreamFn,
+    schedule: Mutex<Schedule>,
+}
+
+/// Session-scoped controller that arms in-flight prompt-cache refreshes while
+/// tool calls execute and aborts them as soon as tools complete or cancel.
+#[derive(Clone)]
+pub struct ToolKeepaliveController {
+    shared: Arc<KeepaliveShared>,
+}
+
+impl ToolKeepaliveController {
+    /// Mark one tool execution as active. The returned guard disarms keepalive
+    /// when dropped (when the last active tool finishes or cancels).
+    #[must_use]
+    pub fn arm_tool(&self) -> ToolKeepaliveGuard {
+        let mut guard = self
+            .shared
+            .schedule
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active_tools += 1;
+        maybe_start_tool_task(&self.shared, &mut guard);
+        drop(guard);
+        ToolKeepaliveGuard {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+/// RAII guard for one active tool execution; dropping it immediately aborts
+/// any in-flight tool-keepalive task and HTTP stream once no tools remain.
+pub struct ToolKeepaliveGuard {
+    shared: Arc<KeepaliveShared>,
+}
+
+impl Drop for ToolKeepaliveGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .shared
+            .schedule
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active_tools = guard.active_tools.saturating_sub(1);
+        if guard.active_tools == 0 {
+            if let Some(task) = guard.tool_task.take() {
+                task.abort_now();
+            }
+        }
+    }
+}
+
+fn maybe_start_tool_task(shared: &Arc<KeepaliveShared>, guard: &mut Schedule) {
+    if guard.active_tools == 0 || guard.tool_task.is_some() {
+        return;
+    }
+    let Some(target) = guard.tool_target.as_ref() else {
+        return;
+    };
+    if target.generation != guard.generation {
+        return;
+    }
+    let generation = target.generation;
+    let abort = AbortController::new();
+    let signal = abort.signal();
+    let shared = Arc::clone(shared);
+    let handle = tokio::spawn(async move {
+        run_tool_keepalive(shared, generation, signal).await;
+    });
+    guard.tool_task = Some(ActiveToolKeepalive { abort, handle });
 }
 
 /// Whether a model's cache pricing makes a ping pay: it bills cache writes,
@@ -64,81 +178,240 @@ fn worth_pinging(model: &Model) -> bool {
         && cost.cache_read <= cost.input * MAX_READ_TO_INPUT_PRICE
 }
 
+/// Compute per-ping read cost and write-minus-read break-even ceiling (USD).
+/// Returns `None` unless `0 < cache_read < cache_write` and at least one ping
+/// stays strictly below the write cost it saves.
+fn tool_keepalive_economics(model: &Model, cache_tokens: u64) -> Option<(f64, f64)> {
+    let read = model.cost.cache_read;
+    let write = model.cost.cache_write;
+    if !(read > 0.0 && read < write) || cache_tokens == 0 {
+        return None;
+    }
+    let tokens = cache_tokens as f64;
+    let ping_cost_usd = tokens * read / 1_000_000.0;
+    let break_even_ceiling_usd = tokens * (write - read) / 1_000_000.0;
+    (ping_cost_usd < break_even_ceiling_usd).then_some((ping_cost_usd, break_even_ceiling_usd))
+}
+
 fn cached_tokens(usage: &Usage) -> u64 {
     usage.cache_read + usage.cache_write
 }
 
-/// Wrap `inner` so each end-of-turn reply on a model worth pinging schedules
-/// one long-retention ping of the same request after [`PING_DELAY`]. The ping
-/// runs on `inner` directly, so it never reaches the agent loop or the
-/// session history; its usage goes to `record`.
+/// Wrap `inner` so:
+/// - each end-of-turn reply on a model worth pinging schedules one
+///   long-retention ping of the same request after [`PING_DELAY`], and
+/// - each `ToolUse` reply records a target refreshed every [`TOOL_PING_INTERVAL`]
+///   while tools are armed through the returned [`ToolKeepaliveController`].
+///
+/// Pings run on `inner` directly, so they never reach the agent loop or session
+/// history; their usage goes to `record`.
 pub(crate) fn wrap_stream_fn(
     enabled: KeepaliveEnabled,
     record: RecordPing,
     inner: StreamFn,
-) -> StreamFn {
-    let schedule = Arc::new(Mutex::new(Schedule {
-        generation: 0,
-        pending: None,
-    }));
-    Arc::new(move |model, context, options| {
+) -> (StreamFn, ToolKeepaliveController) {
+    let shared = Arc::new(KeepaliveShared {
+        enabled,
+        record,
+        inner,
+        schedule: Mutex::new(Schedule {
+            generation: 0,
+            idle_pending: None,
+            active_tools: 0,
+            tool_target: None,
+            tool_task: None,
+        }),
+    });
+    let controller = ToolKeepaliveController {
+        shared: Arc::clone(&shared),
+    };
+    let wrapped: StreamFn = Arc::new(move |model, context, options| {
         let generation = {
-            let mut schedule = schedule
+            let mut schedule = shared
+                .schedule
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(pending) = schedule.pending.take() {
+            if let Some(pending) = schedule.idle_pending.take() {
                 pending.abort();
             }
+            if let Some(task) = schedule.tool_task.take() {
+                task.abort_now();
+            }
+            schedule.tool_target = None;
             schedule.generation += 1;
             schedule.generation
         };
-        let last = (worth_pinging(&model) && options.cache_retention != Some(CacheRetention::Long))
-            .then(|| LastRequest {
-                model: model.clone(),
-                context: context.clone(),
-                options: options.clone(),
-            });
-        let stream = inner(model, context, options);
-        let schedule = Arc::clone(&schedule);
-        let enabled = Arc::clone(&enabled);
-        let record = Arc::clone(&record);
-        let inner = Arc::clone(&inner);
+        let started = Instant::now();
+        let last = (worth_pinging(&model)
+            && !matches!(
+                options.cache_retention,
+                Some(CacheRetention::Long | CacheRetention::None)
+            ))
+        .then(|| LastRequest {
+            model: model.clone(),
+            context: context.clone(),
+            options: options.clone(),
+        });
+        let stream = (shared.inner)(model, context, options);
+        let shared = Arc::clone(&shared);
         Box::pin(async move {
             let stream = stream.await?;
             let Some(last) = last else {
                 return Ok(stream);
             };
             let on_reply: OnReply = Box::new(move |reply| {
-                if reply.stop_reason != StopReason::Stop
-                    || cached_tokens(&reply.usage) < MIN_CACHED_TOKENS
-                {
+                let cache_tokens = cached_tokens(&reply.usage);
+                if cache_tokens < MIN_CACHED_TOKENS {
                     return;
                 }
-                let mut guard = schedule
+                let mut guard = shared
+                    .schedule
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if guard.generation != generation {
                     return;
                 }
-                guard.pending = Some(tokio::spawn(async move {
-                    tokio::time::sleep(PING_DELAY).await;
-                    if enabled() {
-                        ping(&inner, last, &record).await;
+                match reply.stop_reason {
+                    StopReason::Stop => {
+                        let shared_for_idle = Arc::clone(&shared);
+                        guard.idle_pending = Some(tokio::spawn(async move {
+                            tokio::time::sleep(PING_DELAY).await;
+                            if (shared_for_idle.enabled)() {
+                                idle_ping(&shared_for_idle.inner, last, &shared_for_idle.record)
+                                    .await;
+                            }
+                        }));
                     }
-                }));
+                    StopReason::ToolUse => {
+                        let Some((ping_cost_usd, break_even_ceiling_usd)) =
+                            tool_keepalive_economics(&last.model, cache_tokens)
+                        else {
+                            return;
+                        };
+                        guard.tool_target = Some(ToolKeepaliveTarget {
+                            generation,
+                            last,
+                            cache_t0: started,
+                            spent_usd: 0.0,
+                            ping_cost_usd,
+                            break_even_ceiling_usd,
+                            pings_sent: 0,
+                        });
+                        maybe_start_tool_task(&shared, &mut guard);
+                    }
+                    StopReason::Length | StopReason::Error | StopReason::Aborted => {}
+                }
             });
             Ok(Box::new(ObservedStream {
                 inner: stream,
                 on_reply: Some(on_reply),
             }) as Box<dyn ModelStream>)
         })
-    })
+    });
+    (wrapped, controller)
 }
 
-/// The long-retention ping: the last request as sent, with a one-token reply.
-/// The reasoning setting stays as sent: Anthropic drops the cached messages
-/// when thinking changes. The reply is dropped; only the bill is kept.
-async fn ping(inner: &StreamFn, last: LastRequest, record: &RecordPing) {
+enum ToolPingOutcome {
+    Refreshed { billed_usd: f64 },
+    Failed,
+    Aborted,
+}
+
+async fn run_tool_keepalive(
+    shared: Arc<KeepaliveShared>,
+    generation: u64,
+    abort_signal: AbortSignal,
+) {
+    loop {
+        let sleep_until = {
+            let guard = shared
+                .schedule
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.generation != generation || guard.active_tools == 0 {
+                return;
+            }
+            let Some(target) = guard.tool_target.as_ref() else {
+                return;
+            };
+            if target.pings_sent >= MAX_TOOL_PINGS
+                || target.spent_usd + target.ping_cost_usd >= target.break_even_ceiling_usd
+                || Instant::now().saturating_duration_since(target.cache_t0) >= CACHE_TTL
+            {
+                return;
+            }
+            target.cache_t0 + TOOL_PING_INTERVAL
+        };
+
+        tokio::select! {
+            biased;
+            () = abort_signal.aborted() => return,
+            () = tokio::time::sleep_until(sleep_until) => {}
+        }
+
+        if abort_signal.is_aborted() {
+            return;
+        }
+
+        let request = {
+            let mut guard = shared
+                .schedule
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.generation != generation || guard.active_tools == 0 {
+                return;
+            }
+            let Some(target) = guard.tool_target.as_mut() else {
+                return;
+            };
+            let now = Instant::now();
+            if target.pings_sent >= MAX_TOOL_PINGS
+                || target.spent_usd + target.ping_cost_usd >= target.break_even_ceiling_usd
+                || now.saturating_duration_since(target.cache_t0) >= CACHE_TTL
+                || !(shared.enabled)()
+            {
+                return;
+            }
+            target.cache_t0 = now;
+            target.last.clone()
+        };
+
+        let outcome = tool_ping(&shared.inner, request, abort_signal.clone(), &shared.record).await;
+
+        let mut guard = shared
+            .schedule
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.generation != generation || abort_signal.is_aborted() {
+            return;
+        }
+        match outcome {
+            ToolPingOutcome::Refreshed { billed_usd } => {
+                if let Some(target) = guard.tool_target.as_mut() {
+                    target.pings_sent += 1;
+                    let delta = if billed_usd > 0.0 {
+                        billed_usd
+                    } else {
+                        target.ping_cost_usd
+                    };
+                    target.spent_usd += delta;
+                }
+            }
+            ToolPingOutcome::Failed => {
+                guard.tool_target = None;
+                return;
+            }
+            ToolPingOutcome::Aborted => {
+                return;
+            }
+        }
+    }
+}
+
+/// The long-retention idle ping: the last request as sent, with a one-token
+/// reply. The reasoning setting stays as sent: Anthropic drops the cached
+/// messages when thinking changes. The reply is dropped; only the bill is kept.
+async fn idle_ping(inner: &StreamFn, last: LastRequest, record: &RecordPing) {
     let LastRequest {
         model,
         context,
@@ -146,11 +419,54 @@ async fn ping(inner: &StreamFn, last: LastRequest, record: &RecordPing) {
     } = last;
     options.cache_retention = Some(CacheRetention::Long);
     options.max_tokens = Some(1);
-    options.signal = pa_agent::abort::AbortSignal::never();
+    options.signal = AbortSignal::never();
     let reply = match inner(model.clone(), context, options).await {
         Ok(mut stream) => stream.result().await,
         Err(error) => Err(error),
     };
+    record_ping_reply(&model, reply, record);
+}
+
+/// In-flight tool-call keepalive refresh: preserves the request's 5-minute
+/// retention (paying only a cache read, not a 1-hour write), requests a
+/// minimal 1-token reply, and wires `abort_signal` so tool completion or
+/// cancellation terminates the in-flight request immediately.
+async fn tool_ping(
+    inner: &StreamFn,
+    last: LastRequest,
+    abort_signal: AbortSignal,
+    record: &RecordPing,
+) -> ToolPingOutcome {
+    let LastRequest {
+        model,
+        context,
+        mut options,
+    } = last;
+    options.max_tokens = Some(1);
+    options.signal = abort_signal.clone();
+    let request_fut = async {
+        let mut stream = inner(model.clone(), context, options).await?;
+        stream.result().await
+    };
+    let reply = tokio::select! {
+        biased;
+        () = abort_signal.aborted() => return ToolPingOutcome::Aborted,
+        reply = request_fut => reply,
+    };
+    if abort_signal.is_aborted() {
+        return ToolPingOutcome::Aborted;
+    }
+    match record_ping_reply(&model, reply, record) {
+        Some(billed_usd) => ToolPingOutcome::Refreshed { billed_usd },
+        None => ToolPingOutcome::Failed,
+    }
+}
+
+fn record_ping_reply(
+    model: &Model,
+    reply: anyhow::Result<AssistantMessage>,
+    record: &RecordPing,
+) -> Option<f64> {
     match reply {
         Ok(reply) => {
             tracing::debug!(
@@ -158,6 +474,7 @@ async fn ping(inner: &StreamFn, last: LastRequest, record: &RecordPing) {
                 cache_write = reply.usage.cache_write,
                 "prompt cache keepalive ping"
             );
+            let billed_usd = reply.usage.cost.total;
             if let Some(usage) = ModelUsage::new(
                 PING_USAGE_SOURCE,
                 &model.provider,
@@ -166,8 +483,12 @@ async fn ping(inner: &StreamFn, last: LastRequest, record: &RecordPing) {
             ) {
                 record(usage);
             }
+            Some(billed_usd)
         }
-        Err(error) => tracing::warn!(%error, "prompt cache keepalive ping failed"),
+        Err(error) => {
+            tracing::warn!(%error, "prompt cache keepalive ping failed");
+            None
+        }
     }
 }
 
