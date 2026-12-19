@@ -280,11 +280,13 @@ impl Worker {
             (Some(path), false) if path.exists() => {
                 let loaded = {
                     let path = path.clone();
+                    let reopen_cwd = cwd.clone();
                     let agent_dir = self.config.agent_dir.clone();
                     tokio::task::spawn_blocking(move || {
                         let lease = crate::lease::acquire_runtime_session_lease(&path, &agent_dir)?;
                         pa_core::session::manager::repair_jsonl_damage(&path);
                         let mut store = SessionFile::open_windowed(&path)?;
+                        store.enrich_legacy_git(Some(&reopen_cwd));
                         store.lease = Some(Arc::new(lease));
                         Ok(store)
                     })

@@ -555,3 +555,138 @@ async fn suspended_state_waits_for_idle_during_busy_abort_and_broadcasts_clear_o
         "resume_queued_input must broadcast a session_action_update clearing queuedInputSuspended"
     );
 }
+
+#[tokio::test]
+async fn create_and_reopen_populate_git_context_for_repo_and_subpath_scopes() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("buzz-plugins");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&[
+        "remote",
+        "add",
+        "origin",
+        "git@github.com:Neara-Software/buzz-plugins.git",
+    ]);
+    std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let identity = pa_core::session::scope::resolve_dir_identity(&repo);
+    let repo_filter = pa_types::session_scope::SessionScopeFilter::Repo {
+        cwd: repo.to_string_lossy().to_string(),
+        repo_id: identity.repo_id.clone(),
+        common_dir: identity.common_dir.clone(),
+    };
+    let subpath_filter = pa_types::session_scope::SessionScopeFilter::Subpath {
+        cwd: repo.to_string_lossy().to_string(),
+        repo_id: identity.repo_id.clone(),
+        common_dir: identity.common_dir.clone(),
+        relpath: String::new(),
+    };
+
+    let sessions_dir = root.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+
+    // 1. Fresh daemon-created session persists git context and exposes it in live summaries.
+    let fresh_worker = std::sync::Arc::new(Worker::new(
+        WorkerConfig {
+            socket_path: root.path().join("fresh.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "fresh-session".to_string(),
+            agent_dir: root.path().join("agent-fresh"),
+            recovery_journal_path: root.path().join("fresh-recovery.jsonl"),
+            telemetry_disabled: None,
+            script: Some(json!({ "responses": ["ack"] })),
+        },
+        None,
+    ));
+    let fresh_created = fresh_worker
+        .dispatch(
+            "create",
+            &json!({
+                "cwd": repo.to_string_lossy(),
+                "sessionDir": sessions_dir.to_string_lossy(),
+            }),
+        )
+        .await;
+    assert!(
+        fresh_created.success,
+        "fresh create failed: {fresh_created:?}"
+    );
+    let fresh_state = fresh_worker.dispatch("get_state", &json!({})).await;
+    let fresh_data = fresh_state.data.as_ref().expect("fresh get_state data");
+    let fresh_git: pa_types::session::GitContext =
+        serde_json::from_value(fresh_data["git"].clone()).expect("fresh summary carries git");
+    let fresh_cwd = fresh_data["cwd"].as_str().unwrap();
+    assert!(repo_filter.matches(fresh_cwd, Some(&fresh_git)));
+    assert!(subpath_filter.matches(fresh_cwd, Some(&fresh_git)));
+    let fresh_file = fresh_data["sessionFile"].as_str().unwrap();
+    let fresh_header = crate::session_store::read_session_header(std::path::Path::new(fresh_file))
+        .expect("fresh header");
+    assert!(fresh_header.git.is_some(), "fresh header persists git");
+
+    // 2. Reopening a legacy session file with no `git` header enriches live summaries in memory
+    //    without rewriting the on-disk header.
+    let legacy_path = sessions_dir.join("legacy-no-git.jsonl");
+    let legacy_header_line = json!({
+        "type": "session",
+        "version": 3,
+        "id": "legacy-no-git",
+        "timestamp": "2026-12-19T04:11:33.022Z",
+        "cwd": repo.to_string_lossy(),
+        "rlmDepth": 0
+    });
+    std::fs::write(&legacy_path, format!("{legacy_header_line}\n")).unwrap();
+
+    let reopen_worker = std::sync::Arc::new(Worker::new(
+        WorkerConfig {
+            socket_path: root.path().join("reopen.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "reopen-session".to_string(),
+            agent_dir: root.path().join("agent-reopen"),
+            recovery_journal_path: root.path().join("reopen-recovery.jsonl"),
+            telemetry_disabled: None,
+            script: Some(json!({ "responses": ["ack"] })),
+        },
+        None,
+    ));
+    let reopened = reopen_worker
+        .dispatch(
+            "create",
+            &json!({
+                "cwd": repo.to_string_lossy(),
+                "sessionDir": sessions_dir.to_string_lossy(),
+                "sessionPath": legacy_path.to_string_lossy(),
+            }),
+        )
+        .await;
+    assert!(reopened.success, "reopen create failed: {reopened:?}");
+    let reopen_state = reopen_worker.dispatch("get_state", &json!({})).await;
+    let reopen_data = reopen_state.data.as_ref().expect("reopen get_state data");
+    let reopen_git: pa_types::session::GitContext =
+        serde_json::from_value(reopen_data["git"].clone()).expect("reopen summary carries git");
+    let reopen_cwd = reopen_data["cwd"].as_str().unwrap();
+    assert!(repo_filter.matches(reopen_cwd, Some(&reopen_git)));
+    assert!(subpath_filter.matches(reopen_cwd, Some(&reopen_git)));
+    // Append-only reopen invariant: the on-disk first line stays untouched.
+    let on_disk_header =
+        crate::session_store::read_session_header(&legacy_path).expect("legacy header");
+    assert_eq!(on_disk_header.git, None);
+}

@@ -295,12 +295,46 @@ impl SessionFile {
         full.lease.clone_from(&self.lease);
         full.trace_upload.clone_from(&self.trace_upload);
         full.usage_row_sink.clone_from(&self.usage_row_sink);
+        if full
+            .header
+            .git
+            .as_ref()
+            .is_none_or(|git| git.common_dir.is_none() || git.repo_root.is_none())
+            && self.header.git.is_some()
+        {
+            full.header.git.clone_from(&self.header.git);
+        }
         // The merged store's leaf is the window's leaf: re-derive the gate
         // from the merged ACTIVE branch — the full open's own-leaf answer
         // can disagree, a post-snapshot marker must hydrate, and an
         // off-path one must not (the full scan never wins here).
         full.anthropic_warning_shown = full.branch().iter().copied().any(is_warning_shown_row);
         *self = full;
+    }
+
+    /// Fill missing `repo_url`/`common_dir`/`repo_root` on `self.header.git` in
+    /// memory from `self.header.cwd` (or `fallback_cwd`) without rewriting disk.
+    /// Keeps live summaries for reopened legacy sessions eligible for
+    /// `repo`/`subpath`/`group` scope matching.
+    pub fn enrich_legacy_git(&mut self, fallback_cwd: Option<&str>) {
+        let needs_probe = self
+            .header
+            .git
+            .as_ref()
+            .is_none_or(|git| git.common_dir.is_none() || git.repo_root.is_none());
+        if !needs_probe {
+            return;
+        }
+        let cwd = if self.header.cwd.is_empty() {
+            fallback_cwd.unwrap_or_default()
+        } else {
+            self.header.cwd.as_str()
+        };
+        if cwd.is_empty() {
+            return;
+        }
+        let identity = pa_core::session::scope::resolve_dir_identity(Path::new(cwd));
+        self.header.git = identity.enrich_git_context(self.header.git.as_ref());
     }
 
     /// Create a new in-memory session; persisted with the first flush.
@@ -324,7 +358,7 @@ impl SessionFile {
             cwd: cwd.to_string(),
             parent_session: parent_session.map(str::to_string),
             rlm_depth: Some(u64::from(rlm_depth)),
-            git: None,
+            git: pa_core::session::manager::capture_git_context(Path::new(cwd)),
             rest: Map::default(),
         };
         SessionFile {

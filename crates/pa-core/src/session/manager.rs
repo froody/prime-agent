@@ -37,7 +37,7 @@ pub use header::{read_latest_session_name, read_session_header, resolve_fork_ori
 
 mod git;
 pub use git::capture_git_context;
-pub(crate) use git::{git_binary, READ_ONLY_GIT_ENV, READ_ONLY_GIT_OVERRIDES};
+pub(crate) use git::{git_binary, may_be_in_git_repo, READ_ONLY_GIT_ENV, READ_ONLY_GIT_OVERRIDES};
 
 mod repair;
 use repair::serialize_entry;

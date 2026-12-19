@@ -1323,3 +1323,66 @@ fn fork_from_reload_and_compact_preserves_full_prior_history_without_duplicate_k
         "compacted fork keeps summary and kept tail: {after_compact}"
     );
 }
+
+#[test]
+fn install_full_history_preserves_enriched_legacy_git_context() {
+    use std::fmt::Write as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let path = root.path().join("legacy.jsonl");
+    let header = json!({
+        "type": "session",
+        "version": 3,
+        "id": "legacy-window",
+        "timestamp": "2026-12-19T04:11:33.022Z",
+        "cwd": repo.to_string_lossy(),
+        "rlmDepth": 0
+    });
+    let mut body = format!("{header}\n");
+    for i in 0..220 {
+        let entry = json!({
+            "type": "message",
+            "id": format!("m{i}"),
+            "parentId": if i == 0 { Value::Null } else { json!(format!("m{}", i - 1)) },
+            "timestamp": "2026-12-19T04:11:34.000Z",
+            "message": { "role": "user", "content": format!("msg {i}"), "timestamp": i }
+        });
+        let _ = writeln!(body, "{entry}");
+    }
+    let compaction = json!({
+        "type": "compaction",
+        "id": "c1",
+        "parentId": "m219",
+        "timestamp": "2026-12-19T04:11:35.000Z",
+        "summary": "summary",
+        "firstKeptEntryId": "m210",
+        "tokensBefore": 10000
+    });
+    let _ = writeln!(body, "{compaction}");
+    std::fs::write(&path, body).unwrap();
+
+    let mut windowed = SessionFile::open_windowed(&path).unwrap();
+    assert!(
+        windowed.window.is_some(),
+        "fixture must exercise windowed open"
+    );
+    assert_eq!(windowed.header.git, None);
+    windowed.enrich_legacy_git(None);
+    let enriched = windowed.header.git.clone().expect("enriched git");
+    assert!(enriched.common_dir.is_some() && enriched.repo_root.is_some());
+
+    let full = SessionFile::open(&path).unwrap();
+    assert_eq!(full.header.git, None);
+    windowed.install_full_history(full);
+    assert!(windowed.window.is_none());
+    assert_eq!(windowed.header.git, Some(enriched));
+}

@@ -85,7 +85,7 @@ fn resolve_git_binary() -> OsString {
 }
 
 /// Fast-path non-git directories in pure Rust so tempdir sessions skip spawning `git` entirely.
-fn may_be_in_git_repo(cwd: &Path) -> bool {
+pub(crate) fn may_be_in_git_repo(cwd: &Path) -> bool {
     if std::env::var_os("GIT_DIR").is_some_and(|value| !value.is_empty())
         || std::env::var_os("GIT_WORK_TREE").is_some_and(|value| !value.is_empty())
     {

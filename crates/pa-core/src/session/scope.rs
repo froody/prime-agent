@@ -15,6 +15,8 @@ use pa_types::session_scope::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::manager::{git_binary, may_be_in_git_repo, READ_ONLY_GIT_ENV, READ_ONLY_GIT_OVERRIDES};
+
 /// Resolved git repository identity for a single working directory.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DirGitIdentity {
@@ -64,7 +66,7 @@ impl DirGitIdentity {
 /// when `cwd` does not exist.
 #[must_use]
 pub fn resolve_dir_identity(cwd: &Path) -> DirGitIdentity {
-    if !cwd.is_dir() {
+    if !cwd.is_dir() || !may_be_in_git_repo(cwd) {
         return DirGitIdentity::default();
     }
     let probes: [&[&str]; 3] = [
@@ -73,15 +75,18 @@ pub fn resolve_dir_identity(cwd: &Path) -> DirGitIdentity {
         &["rev-parse", "--show-toplevel"],
     ];
     let children = probes.map(|args| {
-        std::process::Command::new("git")
-            .arg("--no-optional-locks")
+        let mut command = std::process::Command::new(git_binary());
+        command
+            .args(READ_ONLY_GIT_OVERRIDES)
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()
+            .stderr(Stdio::null());
+        for (key, value) in READ_ONLY_GIT_ENV {
+            command.env(key, value);
+        }
+        command.spawn().ok()
     });
     let [remote, common_dir, repo_root] = children.map(|child| {
         child?

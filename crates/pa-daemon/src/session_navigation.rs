@@ -297,6 +297,7 @@ impl SessionNavigation {
                 ));
             }
         }
+        file.enrich_legacy_git(cwd.as_deref());
         Ok(PreparedReplacement {
             file,
             cwd,

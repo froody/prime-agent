@@ -228,8 +228,6 @@ impl SessionFile {
             parent_session_of(self),
             self.header.rlm_depth.unwrap_or(0) as u32,
         );
-        forked.header.git =
-            pa_core::session::manager::capture_git_context(Path::new(&self.header.cwd));
         // Same directory as the source session, like TS `createUniqueSessionFileTarget`.
         let file = session_dir.join(session_file_name(forked.session_id()));
         forked.set_path(file);
