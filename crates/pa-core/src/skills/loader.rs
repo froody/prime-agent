@@ -7,6 +7,20 @@ use super::diagnostics::{ResourceCollision, ResourceDiagnostic};
 use super::discovery::{load_skill_from_file, load_skills_from_dir};
 use super::Skill;
 
+/// Per-root loading rule: namespace prefix, optional subdir preservation, and
+/// default manual-only (`disable-model-invocation`) classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillLoadRule {
+    /// Root directory (resolved and canonicalized by the loader).
+    pub root: PathBuf,
+    /// Namespace prefix prepended to loaded skill names (e.g. `"hermes"`).
+    pub namespace: Option<String>,
+    /// Preserve intermediate subdirectories beneath `root` as namespace segments.
+    pub preserve_subdirs: bool,
+    /// Default `disable_model_invocation` for skills under `root`.
+    pub manual: Option<bool>,
+}
+
 pub struct LoadSkillsOptions {
     /// Working directory for project-local skills.
     pub cwd: PathBuf,
@@ -16,6 +30,8 @@ pub struct LoadSkillsOptions {
     pub skill_paths: Vec<String>,
     /// Include default skills directories.
     pub include_defaults: bool,
+    /// Optional per-root namespace and invocation rules.
+    pub skill_rules: Vec<SkillLoadRule>,
 }
 
 pub struct LoadSkillsResult {
@@ -47,6 +63,69 @@ fn is_under_path(target: &Path, root: &Path) -> bool {
     target == root || target.starts_with(&root)
 }
 
+struct CanonicalSkillRule<'a> {
+    canonical_root: PathBuf,
+    rule: &'a SkillLoadRule,
+}
+
+fn normalize_namespace(raw: &str) -> String {
+    raw.split('/')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn apply_skill_rule(skill: &mut Skill, real_path: &Path, rules: &[CanonicalSkillRule<'_>]) {
+    let Some(matched) = rules
+        .iter()
+        .filter(|entry| {
+            real_path == entry.canonical_root || real_path.starts_with(&entry.canonical_root)
+        })
+        .max_by_key(|entry| entry.canonical_root.components().count())
+    else {
+        return;
+    };
+    let mut prefix_parts: Vec<String> = Vec::new();
+    if let Some(ns) = matched.rule.namespace.as_deref() {
+        let clean = normalize_namespace(ns);
+        if !clean.is_empty() {
+            prefix_parts.push(clean);
+        }
+    }
+    if matched.rule.preserve_subdirs {
+        let is_skill_md = real_path.file_name().is_some_and(|name| name == "SKILL.md");
+        // For `<root>/a/b/<skill>/SKILL.md`, intermediate subdirs are `a/b`.
+        // For `<root>/a/b/foo.md`, intermediate subdirs are `a/b`.
+        let intermediate_dir = if is_skill_md {
+            real_path.parent().and_then(Path::parent)
+        } else {
+            real_path.parent()
+        };
+        if let Some(dir) = intermediate_dir {
+            if let Ok(rel) = dir.strip_prefix(&matched.canonical_root) {
+                for comp in rel.components() {
+                    if let std::path::Component::Normal(part) = comp {
+                        let segment = part.to_string_lossy().to_string();
+                        if !segment.is_empty() {
+                            prefix_parts.push(segment);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !prefix_parts.is_empty() {
+        let prefix = prefix_parts.join("/");
+        if !skill.name.starts_with(&format!("{prefix}/")) {
+            skill.name = format!("{prefix}/{}", skill.name);
+        }
+    }
+    if matched.rule.manual == Some(true) {
+        skill.disable_model_invocation = true;
+    }
+}
+
 /// Load skills from all configured locations.
 #[must_use]
 pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
@@ -60,8 +139,16 @@ pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
     let mut all_diagnostics: Vec<ResourceDiagnostic> = Vec::new();
     let mut collision_diagnostics: Vec<ResourceDiagnostic> = Vec::new();
     let mut python_import_diagnostics: Vec<ResourceDiagnostic> = Vec::new();
+    let canonical_rules: Vec<CanonicalSkillRule<'_>> = options
+        .skill_rules
+        .iter()
+        .map(|rule| CanonicalSkillRule {
+            canonical_root: canonicalize_path(&rule.root),
+            rule,
+        })
+        .collect();
 
-    let add_skill = |skill: Skill,
+    let add_skill = |mut skill: Skill,
                      skills: &mut Vec<Skill>,
                      name_winner: &mut HashMap<String, PathBuf>,
                      real_path_set: &mut HashSet<PathBuf>,
@@ -72,6 +159,7 @@ pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
         if real_path_set.contains(&real_path) {
             return;
         }
+        apply_skill_rule(&mut skill, &real_path, &canonical_rules);
         if let Some(winner_path) = name_winner.get(&skill.name) {
             collision_diagnostics.push(ResourceDiagnostic::Collision {
                 message: format!("name \"{}\" collision", skill.name),
@@ -248,6 +336,7 @@ mod tests {
             agent_dir,
             skill_paths: vec![],
             include_defaults: true,
+            skill_rules: vec![],
         });
         let names: Vec<&str> = result.skills.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"alpha"));
@@ -290,6 +379,7 @@ mod tests {
             agent_dir,
             skill_paths: vec![extra.display().to_string()],
             include_defaults: true,
+            skill_rules: vec![],
         });
         let names: Vec<&str> = result.skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["zeta", "alpha", "gamma"]);
@@ -309,6 +399,7 @@ mod tests {
             agent_dir,
             skill_paths: vec![lone.display().to_string(), "/missing/skill".to_string()],
             include_defaults: false,
+            skill_rules: vec![],
         });
         // lone.md: name falls back to the parent directory name.
         assert!(result.skills.iter().any(|s| s.name == "project"));

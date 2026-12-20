@@ -170,8 +170,16 @@ impl PackageManager {
         let project_base_dir = self.cwd().join(super::super::CONFIG_DIR_NAME);
 
         for resource_type in RESOURCE_TYPES {
-            let project_entries = settings_array(&project, resource_type);
-            let global_entries = settings_array(&global, resource_type);
+            let mut project_entries = settings_array(&project, resource_type);
+            let mut global_entries = settings_array(&global, resource_type);
+            if resource_type == ResourceType::Skills {
+                if let Some(sources) = &project.skill_sources {
+                    project_entries.extend(sources.iter().map(|source| source.path.clone()));
+                }
+                if let Some(sources) = &global.skill_sources {
+                    global_entries.extend(sources.iter().map(|source| source.path.clone()));
+                }
+            }
             Self::resolve_local_entries(
                 &project_entries,
                 resource_type,

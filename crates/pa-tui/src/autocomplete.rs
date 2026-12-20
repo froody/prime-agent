@@ -111,6 +111,17 @@ pub struct SlashContext {
     pub at_prompt_start: bool,
 }
 
+/// True when a completion item represents a drill-down skill namespace prefix
+/// (e.g. `skill:hermes/` or `skill:hermes/apple/`).
+#[must_use]
+pub(crate) fn is_skill_namespace_item(value: &str) -> bool {
+    value.starts_with("skill:") && value.ends_with('/')
+}
+
+fn slash_token_allows_inner_slash(token: &str) -> bool {
+    token.starts_with("/skill:")
+}
+
 /// Detect the active slash command context: line 0 with a slash at the trimmed start
 /// is the command position; any other position completes a `/name` token mid-line.
 #[must_use]
@@ -129,7 +140,8 @@ pub fn get_slash_command_context(
             Some(index) => trimmed[..index].to_vec(),
             None => trimmed.clone(),
         };
-        if command_token[1..].contains(&'/') {
+        let token_str: String = command_token.iter().collect();
+        if command_token[1..].contains(&'/') && !slash_token_allows_inner_slash(&token_str) {
             return None;
         }
         return match separator_index {
@@ -159,7 +171,9 @@ pub fn get_slash_command_context(
         .rposition(|c| *c == ' ' || *c == '\t')
         .map_or(0, |index| index + 1);
     let prefix: String = before[token_start..].iter().collect();
-    if !prefix.starts_with('/') || prefix.chars().skip(1).any(|c| c == '/') {
+    if !prefix.starts_with('/')
+        || (prefix.chars().skip(1).any(|c| c == '/') && !slash_token_allows_inner_slash(&prefix))
+    {
         return None;
     }
     Some(SlashContext {
@@ -736,26 +750,127 @@ impl CombinedAutocompleteProvider {
         self.arguments.insert(command, items);
     }
 
+    /// Build hierarchical `skill:` completion entries at `ns_prefix` (either
+    /// `""` at top level, or `"hermes/"`, `"hermes/apple/"`, etc.). Direct
+    /// children stay as full `skill:` entries; deeper subtrees collapse into a
+    /// single synthetic `skill:<ns_prefix><segment>/` folder entry with its
+    /// descendant count.
+    fn skill_entries_at_level(&self, ns_prefix: &str) -> Vec<SlashCommandEntry> {
+        let mut entries: Vec<SlashCommandEntry> = Vec::new();
+        let mut folder_positions: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut folder_counts: Vec<usize> = Vec::new();
+
+        for command in &self.skill_commands {
+            if self.hidden.contains(&command.name) {
+                continue;
+            }
+            let Some(skill_name) = command.name.strip_prefix("skill:") else {
+                if ns_prefix.is_empty() {
+                    entries.push(command.clone());
+                }
+                continue;
+            };
+            let Some(rest) = skill_name.strip_prefix(ns_prefix) else {
+                continue;
+            };
+            if let Some((segment, _tail)) = rest.split_once('/') {
+                let folder_name = format!("skill:{ns_prefix}{segment}/");
+                if let Some(&idx) = folder_positions.get(&folder_name) {
+                    folder_counts[idx] += 1;
+                } else {
+                    let idx = entries.len();
+                    folder_positions.insert(folder_name.clone(), idx);
+                    folder_counts.push(1);
+                    entries.push(SlashCommandEntry {
+                        name: folder_name,
+                        aliases: Vec::new(),
+                        description: None,
+                        argument_hint: None,
+                        takes_argument: false,
+                        source_tag: None,
+                    });
+                }
+            } else {
+                entries.push(command.clone());
+                folder_counts.push(0);
+            }
+        }
+
+        for (entry, count) in entries.iter_mut().zip(folder_counts) {
+            if count > 0 {
+                entry.description = Some(if count == 1 {
+                    "1 skill".to_string()
+                } else {
+                    format!("{count} skills")
+                });
+            }
+        }
+        entries
+    }
+
     /// The slash-name suggestions for a typed prefix (fuzzy filter over `name + aliases`,
     /// registry order preserved on ties; the session's skill commands follow the builtins).
     fn slash_suggestions(&self, prefix: &str) -> Vec<CompletionItem> {
         let query = prefix.strip_prefix('/').unwrap_or(prefix);
+        let to_item = |command: &SlashCommandEntry| CompletionItem {
+            value: command.name.clone(),
+            label: command.name.clone(),
+            description: command.description.clone(),
+            argument_hint: command.argument_hint.clone(),
+            source_tag: command.source_tag.clone(),
+        };
+
+        if let Some(after_skill) = query.strip_prefix("skill:") {
+            let (ns_prefix, leaf_query) = match after_skill.rfind('/') {
+                Some(slash) => (&after_skill[..=slash], &after_skill[slash + 1..]),
+                None => ("", after_skill),
+            };
+            let level_entries = self.skill_entries_at_level(ns_prefix);
+            let level_refs: Vec<&SlashCommandEntry> = level_entries.iter().collect();
+            let level_scored = if leaf_query.is_empty() {
+                level_refs
+            } else {
+                fuzzy_filter(&level_refs, query, |command| command.search_text())
+            };
+            if !level_scored.is_empty() || leaf_query.is_empty() {
+                return level_scored.into_iter().map(to_item).collect();
+            }
+            // Fallback: user typed a leaf name directly (e.g. `/skill:apple-notes`
+            // or `/skill:hermes/notes`) that lives deeper under `ns_prefix`.
+            let full_prefix = format!("skill:{ns_prefix}");
+            let deep_refs: Vec<&SlashCommandEntry> = self
+                .skill_commands
+                .iter()
+                .filter(|command| {
+                    !self.hidden.contains(&command.name) && command.name.starts_with(&full_prefix)
+                })
+                .collect();
+            return fuzzy_filter(&deep_refs, query, |command| command.search_text())
+                .into_iter()
+                .map(to_item)
+                .collect();
+        }
+
+        let top_skills = self.skill_entries_at_level("");
         let commands: Vec<&SlashCommandEntry> = self
             .commands
             .iter()
-            .chain(self.skill_commands.iter())
             .filter(|command| !self.hidden.contains(&command.name))
+            .chain(top_skills.iter())
             .collect();
         let scored = fuzzy_filter(&commands, query, |command| command.search_text());
-        scored
+        if !scored.is_empty() || query.is_empty() {
+            return scored.into_iter().map(to_item).collect();
+        }
+        let deep_refs: Vec<&SlashCommandEntry> = self
+            .skill_commands
+            .iter()
+            .filter(|command| !self.hidden.contains(&command.name))
+            .collect();
+        fuzzy_filter(&deep_refs, query, |command| command.search_text())
             .into_iter()
-            .map(|command| CompletionItem {
-                value: command.name.clone(),
-                label: command.name.clone(),
-                description: command.description.clone(),
-                argument_hint: command.argument_hint.clone(),
-                source_tag: command.source_tag.clone(),
-            })
+            .map(to_item)
             .collect()
     }
 
@@ -910,11 +1025,12 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
         // through the slash path — the line keeps its leading `/`.
         if let Some(context) = get_slash_command_context(lines, cursor_line, cursor_col) {
             if context.kind == SlashKind::Name
-                && self
-                    .commands
-                    .iter()
-                    .chain(self.skill_commands.iter())
-                    .any(|command| command.name == item.value)
+                && (is_skill_namespace_item(&item.value)
+                    || self
+                        .commands
+                        .iter()
+                        .chain(self.skill_commands.iter())
+                        .any(|command| command.name == item.value))
             {
                 return self.apply_slash_completion(
                     lines,

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use crate::skills::diagnostics::{ResourceCollision, ResourceDiagnostic};
 use crate::skills::{
-    load_prompt_templates, load_skills, LoadPromptTemplatesOptions, LoadSkillsOptions,
-    PromptTemplate, Skill, SkillKind, SourceScope,
+    load_prompt_templates, load_skills, matches_skill_pattern, LoadPromptTemplatesOptions,
+    LoadSkillsOptions, PromptTemplate, Skill, SkillKind, SkillLoadRule, SourceScope,
 };
 
 /// AGENTS.md-family candidates, in priority order.
@@ -163,6 +163,82 @@ pub fn mcp_gating(
     crate::mcp::McpManager::prompt_gating(user_servers, agent_dir)
 }
 
+fn resolve_skill_source_root(input: &str, base: &Path) -> PathBuf {
+    let trimmed = input.trim();
+    if trimmed == "~" {
+        return pa_types::platform::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return pa_types::platform::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(rest);
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
+}
+
+fn collect_skill_rules(
+    settings: &SettingsManager,
+    cwd: &Path,
+    agent_dir: &Path,
+    repo_trust: RepoTrust,
+) -> Vec<SkillLoadRule> {
+    let mut rules = Vec::new();
+    let project_base = cwd.join(crate::settings::CONFIG_DIR_NAME);
+    if repo_trust == RepoTrust::Trusted {
+        if let Some(sources) = &settings.project_settings().skill_sources {
+            for source in sources {
+                rules.push(SkillLoadRule {
+                    root: resolve_skill_source_root(&source.path, &project_base),
+                    namespace: source.namespace.clone(),
+                    preserve_subdirs: source.preserve_subdirs.unwrap_or(false),
+                    manual: source.manual,
+                });
+            }
+        }
+    }
+    if let Some(sources) = &settings.global_settings().skill_sources {
+        for source in sources {
+            rules.push(SkillLoadRule {
+                root: resolve_skill_source_root(&source.path, agent_dir),
+                namespace: source.namespace.clone(),
+                preserve_subdirs: source.preserve_subdirs.unwrap_or(false),
+                manual: source.manual,
+            });
+        }
+    }
+    rules
+}
+
+fn collect_invocation_patterns(
+    settings: &SettingsManager,
+    repo_trust: RepoTrust,
+) -> (Vec<String>, Vec<String>) {
+    let mut manual = settings
+        .global_settings()
+        .manual_skills
+        .clone()
+        .unwrap_or_default();
+    let mut auto = settings
+        .global_settings()
+        .auto_skills
+        .clone()
+        .unwrap_or_default();
+    if repo_trust == RepoTrust::Trusted {
+        if let Some(project_manual) = &settings.project_settings().manual_skills {
+            manual.extend(project_manual.iter().cloned());
+        }
+        if let Some(project_auto) = &settings.project_settings().auto_skills {
+            auto.extend(project_auto.iter().cloned());
+        }
+    }
+    (manual, auto)
+}
+
 /// Load all session resources: package-manager resolution (configured
 /// packages, settings arrays, auto-discovery, bundled skills) feeds the
 /// enabled skill and prompt paths.
@@ -177,6 +253,8 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
         .unwrap_or_else(|| SettingsManager::create(&options.cwd, &options.agent_dir));
     let context_search_policy = settings.get_context_search_policy();
     let repo_trust = settings.repo_trust_for(&options.cwd);
+    let skill_rules = collect_skill_rules(&settings, &options.cwd, &options.agent_dir, repo_trust);
+    let (manual_patterns, auto_patterns) = collect_invocation_patterns(&settings, repo_trust);
     let resolution = resolution::resolve_session_resources(&options, settings, repo_trust)?;
 
     let mut resources = LoadedResources::default();
@@ -194,6 +272,7 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
             agent_dir: options.agent_dir.clone(),
             skill_paths: resolution.skill_paths.clone(),
             include_defaults: false,
+            skill_rules,
         })
     };
     let mut demoted: Vec<PathBuf> = Vec::new();
@@ -205,6 +284,18 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
                 resolution::find_source_info(&resolution.source_infos, &skill.file_path)
             {
                 skill.source_info = source_info;
+            }
+            if manual_patterns
+                .iter()
+                .any(|pattern| matches_skill_pattern(pattern, &skill.name))
+            {
+                skill.disable_model_invocation = true;
+            }
+            if auto_patterns
+                .iter()
+                .any(|pattern| matches_skill_pattern(pattern, &skill.name))
+            {
+                skill.disable_model_invocation = false;
             }
             if skill.source_info.scope == SourceScope::Project && skill.is_python() {
                 // Project files can supply pyproject.toml and Python modules.
@@ -1002,5 +1093,118 @@ mod tests {
             .any(|f| f.content == "trusted instructions"));
         assert!(allowed.skills.iter().any(|s| s.name == "global-skill"));
         assert!(allowed.skills.iter().any(|s| s.name == "repo-skill"));
+    }
+
+    #[test]
+    fn skill_sources_namespace_manual_classification_and_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_dir = tmp.path().join("agent");
+        let cwd = tmp.path().join("work");
+        let hermes_dir = tmp.path().join("hermes-skills");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+
+        // Top-level user skill named `tdd`
+        let top_tdd = agent_dir.join("skills/tdd");
+        fs::create_dir_all(&top_tdd).unwrap();
+        fs::write(
+            top_tdd.join("SKILL.md"),
+            "---
+name: tdd
+description: top-level tdd
+---
+Top TDD body",
+        )
+        .unwrap();
+
+        // Hermes skills under nested category folders: one shares leaf name `tdd`
+        let hermes_tdd = hermes_dir.join("dev/tdd");
+        let hermes_notes = hermes_dir.join("apple/apple-notes");
+        fs::create_dir_all(&hermes_tdd).unwrap();
+        fs::create_dir_all(&hermes_notes).unwrap();
+        fs::write(
+            hermes_tdd.join("SKILL.md"),
+            "---
+name: tdd
+description: hermes tdd
+---
+Hermes TDD body",
+        )
+        .unwrap();
+        fs::write(
+            hermes_notes.join("SKILL.md"),
+            "---
+name: apple-notes
+description: hermes apple notes
+---
+Apple Notes body",
+        )
+        .unwrap();
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({
+                "skillSources": [
+                    {
+                        "path": hermes_dir.to_string_lossy(),
+                        "namespace": "hermes",
+                        "manual": true,
+                        "preserveSubdirs": true
+                    }
+                ],
+                "manualSkills": ["tdd"],
+                "autoSkills": ["hermes/apple/*"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let loaded = load_resources(ResourceLoaderOptions {
+            bundled_skills_dir: BundledSkillsDir::Disabled,
+            ..ResourceLoaderOptions::new(&cwd, &agent_dir)
+        })
+        .unwrap();
+
+        let by_name = |name: &str| loaded.skills.iter().find(|s| s.name == name);
+        let top = by_name("tdd").expect("top-level tdd loads without collision");
+        let h_tdd = by_name("hermes/dev/tdd").expect("namespaced hermes/dev/tdd loads");
+        let h_notes = by_name("hermes/apple/apple-notes").expect("namespaced apple-notes loads");
+
+        // `tdd` forced manual by `manualSkills`, `hermes/dev/tdd` manual by source,
+        // `hermes/apple/apple-notes` promoted back to auto by `autoSkills`.
+        assert!(top.disable_model_invocation);
+        assert!(h_tdd.disable_model_invocation);
+        assert!(!h_notes.disable_model_invocation);
+
+        // Prompt only includes auto skills.
+        let prompt = crate::skills::format_skills_for_prompt(&loaded.skills);
+        assert!(prompt.contains("hermes/apple/apple-notes"));
+        assert!(!prompt.contains("<name>tdd</name>"));
+        assert!(!prompt.contains("<name>hermes/dev/tdd</name>"));
+
+        // Manual skills remain invocable via `/skill:` leading and mid-message.
+        let (expanded, used) = crate::skills::expand_skill_command(
+            "/skill:hermes/dev/tdd write tests",
+            &loaded.skills,
+        );
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].name, "hermes/dev/tdd");
+        assert!(expanded.contains("Hermes TDD body"));
+
+        let (mid_expanded, mid_used) = crate::skills::expand_skill_command(
+            "use /skill:hermes/dev/tdd and /skill:tdd please",
+            &loaded.skills,
+        );
+        assert_eq!(mid_used.len(), 2);
+        assert!(mid_expanded.contains("Hermes TDD body"));
+        assert!(mid_expanded.contains("Top TDD body"));
+
+        // Skill statuses mark manual skills as Hidden.
+        let status = loaded
+            .skill_statuses
+            .iter()
+            .find(|s| s.name == "hermes/dev/tdd")
+            .unwrap();
+        assert_eq!(status.state, SkillState::Hidden);
     }
 }

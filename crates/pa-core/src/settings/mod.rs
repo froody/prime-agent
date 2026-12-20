@@ -20,6 +20,6 @@ pub use types::{
     ContextSearchPolicy, GoalSettings, HookSpec, HooksSettings, InjectionGuardSettings,
     InterventionErrorPolicy, InterventionsSettings, ModelRouteCandidate, ModelRouterSettings,
     QueueModeSetting, RepoTrust, RepoTrustSettings, Settings, ShellEnvironmentInherit,
-    ShellEnvironmentPolicy, SteeringCriticSettings, ThinkingLevelSetting, ToolRiskGateSettings,
-    TransportSetting, UpdateChannel, WebSearchProvider,
+    ShellEnvironmentPolicy, SkillSourceConfig, SteeringCriticSettings, ThinkingLevelSetting,
+    ToolRiskGateSettings, TransportSetting, UpdateChannel, WebSearchProvider,
 };

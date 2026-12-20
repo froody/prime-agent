@@ -20,7 +20,8 @@ fn scope_for_source(source: &str) -> SourceScope {
 }
 
 fn python_import_name_for_skill(name: &str) -> String {
-    name.replace('-', "_")
+    let leaf = name.rsplit('/').next().unwrap_or(name);
+    leaf.replace('-', "_")
 }
 
 fn is_valid_python_import_name(name: &str) -> bool {

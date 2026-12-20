@@ -1061,3 +1061,101 @@ fn file_rows_show_their_path_inline() {
         ]
     );
 }
+
+fn provider_with_namespaced_skills(base: &str) -> CombinedAutocompleteProvider {
+    let mut provider = provider(base);
+    let skill = |name: &str, desc: &str| SlashCommandEntry {
+        name: format!("skill:{name}"),
+        aliases: Vec::new(),
+        description: Some(desc.to_string()),
+        argument_hint: Some(SKILL_ARGUMENT_HINT.to_string()),
+        takes_argument: true,
+        source_tag: None,
+    };
+    provider.set_skill_commands(vec![
+        skill("tdd", "Top-level TDD"),
+        skill("hermes/tdd", "Hermes TDD"),
+        skill("hermes/apple/apple-notes", "Manage Apple Notes"),
+        skill("hermes/apple/imessage", "Send iMessages"),
+    ]);
+    provider
+}
+
+#[test]
+fn skill_namespaces_collapse_progressively_and_drill_down() {
+    let provider = provider_with_namespaced_skills("/tmp");
+
+    // Top level `/skill:` shows direct leaf + collapsed `skill:hermes/` folder.
+    let top = provider.slash_suggestions("/skill:");
+    let top_values: Vec<&str> = top.iter().map(|i| i.value.as_str()).collect();
+    assert_eq!(top_values, vec!["skill:tdd", "skill:hermes/"]);
+    assert_eq!(top[1].description.as_deref(), Some("3 skills"));
+
+    // Drilling into `/skill:hermes/` shows direct child + nested subfolder.
+    let hermes = provider.slash_suggestions("/skill:hermes/");
+    let hermes_values: Vec<&str> = hermes.iter().map(|i| i.value.as_str()).collect();
+    assert_eq!(
+        hermes_values,
+        vec!["skill:hermes/tdd", "skill:hermes/apple/"]
+    );
+    assert_eq!(hermes[1].description.as_deref(), Some("2 skills"));
+
+    // Drilling into `/skill:hermes/apple/` shows leaf skills.
+    let apple = provider.slash_suggestions("/skill:hermes/apple/");
+    let apple_values: Vec<&str> = apple.iter().map(|i| i.value.as_str()).collect();
+    assert_eq!(
+        apple_values,
+        vec![
+            "skill:hermes/apple/apple-notes",
+            "skill:hermes/apple/imessage"
+        ]
+    );
+
+    // Direct fuzzy fallback finds deep skills without typing every segment.
+    let deep_from_root = provider.slash_suggestions("/skill:imessage");
+    assert_eq!(
+        deep_from_root
+            .iter()
+            .map(|i| i.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["skill:hermes/apple/imessage"]
+    );
+    let deep_from_ns = provider.slash_suggestions("/skill:hermes/notes");
+    assert_eq!(
+        deep_from_ns
+            .iter()
+            .map(|i| i.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["skill:hermes/apple/apple-notes"]
+    );
+}
+
+#[test]
+fn slash_context_allows_inner_slash_only_for_skill_commands() {
+    let ctx = get_slash_command_context(&["/skill:hermes/".to_string()], 0, 14)
+        .expect("/skill:hermes/ stays in slash-name context");
+    assert_eq!(ctx.kind, SlashKind::Name);
+    assert_eq!(ctx.prefix, "/skill:hermes/");
+
+    let mid = get_slash_command_context(&["run /skill:hermes/apple/".to_string()], 0, 24)
+        .expect("mid-line /skill:hermes/apple/ stays in slash-name context");
+    assert_eq!(mid.kind, SlashKind::Name);
+    assert_eq!(mid.prefix, "/skill:hermes/apple/");
+
+    // Ordinary filesystem paths must still stay out of slash-command context.
+    assert!(get_slash_command_context(&["/usr/bin".to_string()], 0, 8).is_none());
+    assert!(get_slash_command_context(&["open /usr/bin".to_string()], 0, 13).is_none());
+}
+
+#[test]
+fn accepting_skill_namespace_keeps_no_trailing_space_for_drill_down() {
+    let provider = provider_with_namespaced_skills("/tmp");
+    let ns_item = provider
+        .slash_suggestions("/skill:h")
+        .into_iter()
+        .find(|i| i.value == "skill:hermes/")
+        .expect("skill:hermes/ suggested");
+    let applied = provider.apply_completion(&["/skill:h".to_string()], 0, 8, &ns_item);
+    assert_eq!(applied.lines, vec!["/skill:hermes/"]);
+    assert_eq!(applied.cursor_col, "/skill:hermes/".len());
+}

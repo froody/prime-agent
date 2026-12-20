@@ -106,7 +106,7 @@ impl Editor {
             let slash_name_slash = c == '/'
                 && matches!(&slash_ctx, Some(ctx) if ctx.kind == crate::autocomplete::SlashKind::Name);
             let slash_word_char =
-                slash_ctx.is_some() && (c.is_ascii_alphanumeric() || ".-_".contains(c));
+                slash_ctx.is_some() && (c.is_ascii_alphanumeric() || ".-_:".contains(c));
             if slash_name_slash || slash_word_char {
                 self.request_autocomplete(false, false);
             } else {
@@ -252,7 +252,11 @@ impl Editor {
             self.lines = result.lines;
             self.cursor_line = result.cursor_line;
             self.set_cursor_col(result.cursor_col);
-            self.request_autocomplete_in_symbol_token();
+            if crate::autocomplete::is_skill_namespace_item(&item.value) {
+                self.request_autocomplete(false, false);
+            } else {
+                self.request_autocomplete_in_symbol_token();
+            }
             self.emit(EditorEvent::Changed(self.get_text()));
             return;
         }

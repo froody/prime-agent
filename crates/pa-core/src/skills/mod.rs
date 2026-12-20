@@ -17,7 +17,7 @@ pub const MAX_DESCRIPTION_LENGTH: usize = 1024;
 
 pub use diagnostics::{ResourceCollision, ResourceDiagnostic};
 pub use discovery::{load_skills_from_dir, load_skills_from_dir_for_trust};
-pub use loader::{load_skills, LoadSkillsOptions, LoadSkillsResult};
+pub use loader::{load_skills, LoadSkillsOptions, LoadSkillsResult, SkillLoadRule};
 pub use pa_types::slash_commands::parse_slash_command;
 pub use prompt_templates::{
     expand_prompt_template, load_prompt_templates, parse_command_args, substitute_args,
@@ -155,36 +155,78 @@ pub fn get_python_skill_runtime_info(skills: &[Skill]) -> Vec<PythonSkillRuntime
         .collect()
 }
 
-pub(crate) fn validate_name(name: &str, parent_dir_name: &str) -> Vec<String> {
-    let mut errors = Vec::new();
-    if name != parent_dir_name {
-        errors.push(format!(
-            "name \"{name}\" does not match parent directory \"{parent_dir_name}\""
-        ));
-    }
-    if name.len() > MAX_NAME_LENGTH {
+fn validate_name_segment(segment: &str, errors: &mut Vec<String>) {
+    if segment.len() > MAX_NAME_LENGTH {
         errors.push(format!(
             "name exceeds {MAX_NAME_LENGTH} characters ({})",
-            name.len()
+            segment.len()
         ));
     }
-    if !name
+    if !segment
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        || name.is_empty()
+        || segment.is_empty()
     {
         errors.push(
             "name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)"
                 .to_string(),
         );
     }
-    if name.starts_with('-') || name.ends_with('-') {
+    if segment.starts_with('-') || segment.ends_with('-') {
         errors.push("name must not start or end with a hyphen".to_string());
     }
-    if name.contains("--") {
+    if segment.contains("--") {
         errors.push("name must not contain consecutive hyphens".to_string());
     }
+}
+
+pub(crate) fn validate_name(name: &str, parent_dir_name: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let segments: Vec<&str> = name.split('/').collect();
+    let leaf = segments.last().copied().unwrap_or(name);
+    if leaf != parent_dir_name {
+        errors.push(format!(
+            "name \"{name}\" does not match parent directory \"{parent_dir_name}\""
+        ));
+    }
+    if segments.iter().any(|segment| segment.is_empty()) {
+        errors.push("name must not contain empty namespace segments".to_string());
+    } else {
+        for segment in segments {
+            validate_name_segment(segment, &mut errors);
+        }
+    }
     errors
+}
+
+/// Match a skill name against a glob pattern (`*` matches any sequence of
+/// characters including `/`; `?` matches any single character).
+#[must_use]
+pub fn matches_skill_pattern(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = name.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_pat, mut star_name) = (None, 0usize);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pat = Some(pi);
+            star_name = si;
+            pi += 1;
+        } else if let Some(sp) = star_pat {
+            pi = sp + 1;
+            star_name += 1;
+            si = star_name;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 pub(crate) fn validate_description(description: &str) -> Vec<String> {

@@ -244,6 +244,25 @@ pub struct MarkdownSettings {
     pub mermaid: Option<MermaidRenderingMode>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSourceConfig {
+    pub path: String,
+    /// Optional namespace prefix applied to skills loaded under `path`
+    /// (e.g. `"hermes"` → `/skill:hermes/<name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// When `true`, skills from this source default to manual-only
+    /// (`disable-model-invocation = true`: hidden from the system prompt,
+    /// still callable via `/skill:<name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual: Option<bool>,
+    /// When `true`, preserve intermediate subdirectory segments under `path`
+    /// in the skill name (e.g. `hermes/apple/apple-notes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_subdirs: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BundledSkillsSettings {
@@ -468,6 +487,13 @@ pub struct Settings {
     pub mcp_catalog_sources: Option<Vec<String>>,
     pub packages: Option<Vec<serde_json::Value>>,
     pub skills: Option<Vec<String>>,
+    pub skill_sources: Option<Vec<SkillSourceConfig>>,
+    /// Skill names or wildcard patterns (`*`, `?`) forced to manual-only
+    /// (hidden from the system prompt, callable via `/skill:<name>`).
+    pub manual_skills: Option<Vec<String>>,
+    /// Skill names or wildcard patterns (`*`, `?`) forced to auto (shown in
+    /// the system prompt), taking precedence over `manual: true` and `manualSkills`.
+    pub auto_skills: Option<Vec<String>>,
     pub prompts: Option<Vec<String>>,
     pub themes: Option<Vec<String>>,
     pub enable_skill_commands: Option<bool>,

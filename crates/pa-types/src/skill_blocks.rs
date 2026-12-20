@@ -89,9 +89,12 @@ pub fn skill_references(text: &str) -> Vec<&str> {
             if let Some(after) = rest.strip_prefix(SKILL_REFERENCE_PREFIX) {
                 let token = after.split(char::is_whitespace).next().unwrap_or_default();
                 let is_name = !token.is_empty()
-                    && token
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                    && token.split('/').all(|segment| {
+                        !segment.is_empty()
+                            && segment
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    });
                 if is_name && !names.contains(&token) {
                     names.push(token);
                 }
@@ -153,5 +156,13 @@ mod tests {
         let parsed = parse_skill_block(with_args).expect("parses");
         assert_eq!(parsed.content, "b\n</skill>\nkeep2");
         assert_eq!(parsed.user_message.as_deref(), Some("args"));
+    }
+
+    #[test]
+    fn skill_references_accept_namespaced_names_and_reject_paths() {
+        let refs = skill_references(
+            "run /skill:tdd and /skill:hermes/tdd then /skill:hermes/apple/apple-notes              but ignore /skill:x/SKILL.md /skill:hermes/ /skill:/tdd /skill:a//b `/skill:code/ref`",
+        );
+        assert_eq!(refs, vec!["tdd", "hermes/tdd", "hermes/apple/apple-notes"]);
     }
 }

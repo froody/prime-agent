@@ -1295,4 +1295,44 @@ mod tests {
         e.handle_input("ctrl+-");
         assert_eq!(e.get_text(), "abcd");
     }
+
+    #[test]
+    fn tab_on_skill_namespace_drills_into_children_and_reopens_menu() {
+        let mut provider = crate::autocomplete::CombinedAutocompleteProvider::new(
+            Vec::new(),
+            std::path::PathBuf::from("/tmp"),
+        );
+        let skill = |name: &str| crate::autocomplete::SlashCommandEntry {
+            name: format!("skill:{name}"),
+            aliases: Vec::new(),
+            description: Some(name.to_string()),
+            argument_hint: Some("[request]".to_string()),
+            takes_argument: true,
+            source_tag: None,
+        };
+        provider.set_skill_commands(vec![skill("hermes/tdd"), skill("hermes/apple/apple-notes")]);
+
+        let mut e = ed();
+        e.set_autocomplete_provider(Box::new(provider));
+        for ch in "/skill:h".chars() {
+            e.handle_input(&ch.to_string());
+        }
+        e.materialize_autocomplete();
+        assert!(e.is_showing_autocomplete());
+
+        // Tab completes `/skill:hermes/` (no space) and immediately re-opens children.
+        e.handle_input("tab");
+        assert_eq!(e.get_text(), "/skill:hermes/");
+        e.materialize_autocomplete();
+        assert!(e.is_showing_autocomplete());
+        let values: Vec<String> = e
+            .autocomplete
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|item| item.value.clone())
+            .collect();
+        assert_eq!(values, vec!["skill:hermes/tdd", "skill:hermes/apple/"]);
+    }
 }

@@ -187,8 +187,14 @@ impl Editor {
                     self.cursor_line = result.cursor_line;
                     self.set_cursor_col(result.cursor_col);
                     self.cancel_autocomplete();
-                    self.request_autocomplete_in_symbol_token();
-                    if !is_typed_exact || !completed_noop {
+                    let is_skill_namespace =
+                        crate::autocomplete::is_skill_namespace_item(&item.value);
+                    if is_skill_namespace {
+                        self.request_autocomplete(false, false);
+                    } else {
+                        self.request_autocomplete_in_symbol_token();
+                    }
+                    if is_skill_namespace || !is_typed_exact || !completed_noop {
                         self.emit(EditorEvent::Changed(self.get_text()));
                         return;
                     }
