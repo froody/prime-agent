@@ -25,6 +25,7 @@ from .factory import (
     stop_factory,
     watch_factory,
 )
+from . import orchestrator as orchestrate
 from .board import board
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
 
@@ -1325,6 +1326,7 @@ class _RLMNamespace:
     factory = _RLMFactoryNamespace()
     inbox = _RLMInboxNamespace()
     board = board
+    orchestrate = orchestrate
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise TypeError(_NOT_CALLABLE_MESSAGE)
@@ -1372,6 +1374,7 @@ __all__ = [
     "RefinementEvent",
     "bash",
     "board",
+    "orchestrate",
     "decide",
     "delete_subagent",
     "emit",
