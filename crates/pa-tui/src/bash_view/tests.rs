@@ -1249,3 +1249,139 @@ fn running_shell_counts_skip_finished_shells() {
         }
     );
 }
+
+#[test]
+fn live_tail_refresh_updates_running_detail_without_overlap() {
+    let mut view = BashView::new(activities(), 40);
+    assert_eq!(
+        view.poll_interval(),
+        crate::interactive::ACTIVITY_POLL_INTERVAL
+    );
+    let BashViewAction::OpenDetail { generation, .. } = open(&mut view, "a") else {
+        panic!("open detail")
+    };
+    assert_eq!(view.poll_interval(), LIVE_TAIL_POLL_INTERVAL);
+    assert_eq!(
+        view.take_tail_refresh(),
+        None,
+        "initial open fetch in flight blocks periodic refresh"
+    );
+    view.set_output("a", "line 1\nline 2", generation);
+    assert_eq!(
+        view.take_tail_refresh(),
+        Some(("a".to_string(), generation, FIRST_TAIL_LINES))
+    );
+    assert_eq!(
+        view.take_tail_refresh(),
+        None,
+        "in-flight periodic refresh prevents overlapping fetch"
+    );
+    view.set_output("a", "line 1\nline 2\nline 3", generation);
+    let text = frame_text(&view.render(&theme(), 70, &kb())).join("\n");
+    assert!(text.contains("line 3"), "{text}");
+    assert_eq!(view.scroll_from_end, 0);
+    // After landing, the next refresh is allowed and reflects the current tail window.
+    view.tail_window = FIRST_TAIL_LINES * 2;
+    assert_eq!(
+        view.take_tail_refresh(),
+        Some(("a".to_string(), generation, FIRST_TAIL_LINES * 2))
+    );
+}
+
+#[test]
+fn live_tail_refresh_preserves_scroll_and_yields_to_load_more() {
+    let mut view = BashView::new(activities(), 18);
+    let BashViewAction::OpenDetail { generation, .. } = open(&mut view, "a") else {
+        panic!("open detail")
+    };
+    let initial: Vec<String> = (1..=FIRST_TAIL_LINES)
+        .map(|n| format!("line {n}"))
+        .collect();
+    view.set_output("a", &initial.join("\n"), generation);
+    let _ = view.render(&theme(), 70, &kb());
+    assert!(matches!(view.scroll_output(-1), BashViewAction::None));
+    let saved_scroll = view.scroll_from_end;
+    assert!(saved_scroll > 0);
+
+    let Some((_, refresh_gen, _)) = view.take_tail_refresh() else {
+        panic!("expected live tail refresh")
+    };
+    assert_eq!(refresh_gen, generation);
+
+    let mut grown = initial;
+    grown.push("line 51".to_string());
+    view.set_output("a", &grown.join("\n"), refresh_gen);
+    assert_eq!(
+        view.scroll_from_end, saved_scroll,
+        "live refresh must not yank a scrolled-up user back to bottom"
+    );
+
+    // Start a periodic refresh, then scroll to top to trigger LoadMore.
+    let _ = view.take_tail_refresh();
+    let load_more_gen = loop {
+        match view.scroll_output(-1) {
+            BashViewAction::LoadMore {
+                generation: more_gen,
+                ..
+            } => break more_gen,
+            BashViewAction::None => {}
+            other => panic!("unexpected action: {other:?}"),
+        }
+    };
+    assert_ne!(load_more_gen, generation);
+    // A late refresh response or error from the old generation is ignored.
+    view.set_output("a", "stale", generation);
+    view.set_error("stale error".to_string(), true, Some(generation));
+    assert!(view.loading_more);
+    assert!(view.error.is_none());
+
+    let fuller: Vec<String> = (1..=FIRST_TAIL_LINES * 2)
+        .map(|n| format!("line {n}"))
+        .collect();
+    view.set_output("a", &fuller.join("\n"), load_more_gen);
+    assert!(!view.loading_more);
+    assert_eq!(
+        view.output_tail.as_ref().map(|(_, lines)| lines.len()),
+        Some((FIRST_TAIL_LINES * 2) as usize)
+    );
+}
+
+#[test]
+fn finished_transition_runs_one_final_tail_refresh() {
+    let mut view = BashView::new(activities(), 40);
+    let BashViewAction::OpenDetail { generation, .. } = open(&mut view, "a") else {
+        panic!("open detail")
+    };
+    view.set_output("a", "running line", generation);
+    let mut finished = activities();
+    finished[0].status = "finished".to_string();
+    finished[0].exit_code = Some(0);
+    view.apply_activities(finished);
+    assert_eq!(view.poll_interval(), LIVE_TAIL_POLL_INTERVAL);
+    assert_eq!(
+        view.take_tail_refresh(),
+        Some(("a".to_string(), generation, FIRST_TAIL_LINES))
+    );
+    view.set_output("a", "running line\nfinal line", generation);
+    assert_eq!(
+        view.poll_interval(),
+        crate::interactive::ACTIVITY_POLL_INTERVAL
+    );
+    assert_eq!(view.take_tail_refresh(), None);
+
+    // An already-finished detail never polls for live tail refreshes.
+    let mut done_view = BashView::new(activities(), 40);
+    let BashViewAction::OpenDetail {
+        generation: done_gen,
+        ..
+    } = open(&mut done_view, "b")
+    else {
+        panic!("open finished detail")
+    };
+    done_view.set_output("b", "hi", done_gen);
+    assert_eq!(
+        done_view.poll_interval(),
+        crate::interactive::ACTIVITY_POLL_INTERVAL
+    );
+    assert_eq!(done_view.take_tail_refresh(), None);
+}

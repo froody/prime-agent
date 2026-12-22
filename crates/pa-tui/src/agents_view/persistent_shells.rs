@@ -70,7 +70,7 @@ pub(super) fn spawn_action(
     }
 }
 
-fn spawn_tail(
+pub(super) fn spawn_tail(
     client: DaemonClient,
     ui_tx: mpsc::UnboundedSender<UiInput>,
     id: String,
@@ -247,11 +247,12 @@ impl AgentsViewMode {
 
     /// A landed list: the rows rebuild and an open bash view follows, only when it changed; a kill
     /// error clears only when a row moved, never on a running row's duration tick.
-    pub(super) fn apply_persistent_shells(&mut self, data: Value) {
+    pub(super) fn apply_persistent_shells(&mut self, data: Value) -> bool {
         if data == self.persistent_shells {
-            return;
+            return false;
         }
-        if crate::bash_view::registry_rows_moved(&self.persistent_shells, &data) {
+        let rows_moved = crate::bash_view::registry_rows_moved(&self.persistent_shells, &data);
+        if rows_moved {
             if let Some(view) = self.shell_view.as_mut() {
                 view.clear_error();
             }
@@ -259,6 +260,7 @@ impl AgentsViewMode {
         self.session_activity.persistent_shells = shell_counts_by_session(&data);
         self.persistent_shells = data;
         self.rebuild_rows();
+        rows_moved
     }
 }
 

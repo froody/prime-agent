@@ -1462,6 +1462,10 @@ async fn run_interactive_surface(
         let autocomplete_pending = view.editor.has_pending_autocomplete();
         let auto_scroll_armed = session.selection_auto_scroll_armed();
         let bash_refresh_wanted = session.kernel_bash_supported();
+        let bash_poll_interval = match &view.overlay {
+            Some(crate::view::Overlay::Bash(bash_view)) => bash_view.poll_interval(),
+            _ => ACTIVITY_POLL_INTERVAL,
+        };
         let factory_refresh_wanted = session.factory_activity_supported();
         // A settle waiting out a member is pending work like the
         // autocomplete park: the gate runs at the loop top, so its
@@ -1847,12 +1851,13 @@ async fn run_interactive_surface(
                     std::future::pending::<()>().await;
                 }
                 tokio::time::sleep_until(
-                    tokio::time::Instant::from_std(last_bash_refresh + ACTIVITY_POLL_INTERVAL),
+                    tokio::time::Instant::from_std(last_bash_refresh + bash_poll_interval),
                 )
                 .await;
             } => {
                 last_bash_refresh = Instant::now();
                 session.spawn_bash_activity_refresh();
+                session.refresh_open_bash_detail_tail(&mut view);
                 session.refresh_heartbeat_countdowns(&mut view);
             }
             () = async {

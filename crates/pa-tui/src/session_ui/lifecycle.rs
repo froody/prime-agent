@@ -1751,6 +1751,88 @@ mod backfill_tests {
     }
 
     #[tokio::test]
+    async fn refresh_open_bash_detail_tail_updates_running_overlay() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("live-tail.sock");
+            let mut tail_calls = 0usize;
+            let (mut session, server) = mock_session_with_handler(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["kernel_bash_activity"],
+                move |kind, _| match kind {
+                    "list_kernel_bash" => Some(json!({"activities": [
+                        {"id": "s1-bash", "command": "watch date", "status": "running", "durationMs": 1000}
+                    ]})),
+                    "tail_kernel_bash" => {
+                        tail_calls += 1;
+                        let tail = if tail_calls == 1 {
+                            "first"
+                        } else {
+                            "first\nsecond"
+                        };
+                        Some(json!({"tail": tail}))
+                    }
+                    _ => None,
+                },
+            )
+            .await;
+            let (bash_tx, mut bash_rx) = mpsc::unbounded_channel();
+            session.bash_updates = bash_tx;
+            let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+            let mut view = AgentView::new(theme.clone());
+            session.bash_activities = json!({"activities": [
+                {"id": "s1-bash", "command": "watch date", "status": "running", "durationMs": 1000}
+            ]});
+            session.open_bash_view(&mut view);
+            let _ = session.handle_bash_view_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE), &mut view);
+            loop {
+                let update = bash_rx.recv().await.expect("initial tail fetch");
+                let is_tail = matches!(
+                    update,
+                    crate::session_ui::bash::BashActivityUpdate::Tail { .. }
+                );
+                session.apply_bash_activity(update, &mut view);
+                if is_tail {
+                    break;
+                }
+            }
+
+            session.refresh_open_bash_detail_tail(&mut view);
+            loop {
+                let update = bash_rx.recv().await.expect("live tail refresh");
+                let is_tail = matches!(
+                    update,
+                    crate::session_ui::bash::BashActivityUpdate::Tail { .. }
+                );
+                session.apply_bash_activity(update, &mut view);
+                if is_tail {
+                    break;
+                }
+            }
+
+            let Some(Overlay::Bash(bash_view)) = &view.overlay else {
+                panic!("the Bash panel is open");
+            };
+            let text = bash_view
+                .render(&theme, 80, view.editor.keybindings())
+                .into_iter()
+                .map(|line| {
+                    line.into_iter()
+                        .map(|span| span.content)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("second"), "{text}");
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("live tail refresh completes within ten seconds");
+    }
+
+    #[tokio::test]
     async fn an_attach_summary_model_fallback_warns_at_the_session_open() {
         tokio::time::timeout(Duration::from_secs(10), async {
         let dir = tempfile::tempdir().unwrap();

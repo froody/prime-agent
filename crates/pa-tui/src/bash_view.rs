@@ -39,6 +39,10 @@ pub const FIRST_TAIL_LINES: u32 = 50;
 /// The wire's per-request cap: the load-more window doubles up to this.
 pub const TAIL_LINES: u32 = 200;
 
+/// Tail refresh cadence while a detail view is open on a running shell
+/// (or waiting for its final post-exit tail).
+const LIVE_TAIL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// An opaque kernel bash id and its latest catalog metadata (the
 /// `list_kernel_bash` wire rows).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +224,13 @@ pub struct BashView {
     /// The failed open fetch's retry is in flight: further Ups stack no
     /// duplicates, and its landing or failure clears the claim.
     open_retry: bool,
+    /// A periodic tail refresh is currently in flight.
+    refreshing_tail: bool,
+    /// Whether the open detail row was running on open or any subsequent `apply_activities`.
+    detail_was_running: bool,
+    /// Set when `detail_was_running` transitions `true -> false` so one post-exit tail
+    /// fetch captures trailing output.
+    final_tail_pending: bool,
     /// How many lines the window sits lifted off the newest output
     /// (0 = bottom-anchored on the newest lines).
     scroll_from_end: usize,
@@ -247,6 +258,9 @@ impl BashView {
             tail_complete: false,
             loading_more: false,
             open_retry: false,
+            refreshing_tail: false,
+            detail_was_running: false,
+            final_tail_pending: false,
             scroll_from_end: 0,
             detail_region_rows: std::cell::Cell::new(0),
             error: None,
@@ -284,6 +298,9 @@ impl BashView {
         self.tail_complete = false;
         self.loading_more = false;
         self.open_retry = false;
+        self.refreshing_tail = false;
+        self.detail_was_running = false;
+        self.final_tail_pending = false;
         self.scroll_from_end = 0;
     }
 
@@ -299,7 +316,14 @@ impl BashView {
             self.selected_id = Some(first.id.clone());
         }
         if let Mode::Detail { id } = self.mode.clone() {
-            if !self.activities.iter().any(|row| row.id == id) {
+            if let Some(activity) = self.find_activity(&id) {
+                if activity.running() {
+                    self.detail_was_running = true;
+                } else if self.detail_was_running {
+                    self.detail_was_running = false;
+                    self.final_tail_pending = true;
+                }
+            } else {
                 self.mode = Mode::List;
                 self.reset_detail_output();
                 // The dropped detail's fetch error goes with it; a kill error keeps its lifecycle.
@@ -326,6 +350,7 @@ impl BashView {
         // A landed window supersedes a shown fetch error and releases the
         // open retry's claim; a kill error keeps its own lifecycle.
         self.open_retry = false;
+        self.refreshing_tail = false;
         if self.fetch_error {
             self.error = None;
             self.fetch_error = false;
@@ -340,7 +365,9 @@ impl BashView {
                 self.output_tail = Some((id.to_string(), lines));
             }
         } else {
-            self.scroll_from_end = 0;
+            if self.output_tail.is_none() {
+                self.scroll_from_end = 0;
+            }
             self.output_tail = Some((id.to_string(), lines));
         }
         let loaded = self
@@ -355,6 +382,39 @@ impl BashView {
             Mode::Detail { id, .. } => Some(id.clone()),
             Mode::List => None,
         }
+    }
+
+    pub(crate) fn poll_interval(&self) -> std::time::Duration {
+        let live = matches!(
+            &self.mode,
+            Mode::Detail { id }
+                if self.find_activity(id).is_some_and(BashActivity::running)
+                    || self.final_tail_pending
+        );
+        if live {
+            LIVE_TAIL_POLL_INTERVAL
+        } else {
+            crate::interactive::ACTIVITY_POLL_INTERVAL
+        }
+    }
+
+    pub(crate) fn take_tail_refresh(&mut self) -> Option<(String, u64, u32)> {
+        let Mode::Detail { id } = &self.mode else {
+            return None;
+        };
+        let running = self.find_activity(id)?.running();
+        if !running && !self.final_tail_pending {
+            return None;
+        }
+        let initial_in_flight = self.output_tail.is_none() && !self.fetch_error;
+        if initial_in_flight || self.open_retry || self.loading_more || self.refreshing_tail {
+            return None;
+        }
+        if !running {
+            self.final_tail_pending = false;
+        }
+        self.refreshing_tail = true;
+        Some((id.clone(), self.detail_generation, self.tail_window))
     }
 
     /// A fetch failure carries its open generation — a late error from an earlier open
@@ -376,6 +436,7 @@ impl BashView {
             // error knows nothing about the fetches' fate.
             self.loading_more = false;
             self.open_retry = false;
+            self.refreshing_tail = false;
         }
         self.error = Some(error);
         self.fetch_error = fetch;
@@ -479,7 +540,7 @@ impl BashView {
             if self.fetch_error {
                 // One retry at a time: key repeats never stack duplicate
                 // same-generation fetches.
-                if self.open_retry {
+                if self.open_retry || self.refreshing_tail {
                     return BashViewAction::None;
                 }
                 self.open_retry = true;
@@ -505,6 +566,11 @@ impl BashView {
                 if next > self.tail_window {
                     self.tail_window = next;
                     self.loading_more = true;
+                    if self.refreshing_tail {
+                        self.refreshing_tail = false;
+                        self.detail_generation = NEXT_DETAIL_GENERATION
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     return BashViewAction::LoadMore {
                         id,
                         generation: self.detail_generation,
@@ -528,11 +594,13 @@ impl BashView {
                 let Some(id) = self.selected_id.clone() else {
                     return BashViewAction::None;
                 };
-                if self.find_activity(&id).is_some() {
+                if let Some(activity) = self.find_activity(&id) {
+                    let running = activity.running();
                     self.mode = Mode::Detail { id: id.clone() };
                     self.detail_generation =
                         NEXT_DETAIL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.reset_detail_output();
+                    self.detail_was_running = running;
                     return BashViewAction::OpenDetail {
                         id,
                         generation: self.detail_generation,

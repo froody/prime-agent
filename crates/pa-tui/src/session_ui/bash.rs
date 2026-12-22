@@ -246,6 +246,9 @@ impl SessionUi {
                     }
                 }
                 self.update_subagent_summary(view);
+                if rows_settled {
+                    self.refresh_open_bash_detail_tail(view);
+                }
             }
             BashActivityUpdate::Tail {
                 activity_id,
@@ -297,6 +300,17 @@ impl SessionUi {
         self.subagents_focused = false;
         self.update_subagent_summary(view);
         self.dirty = true;
+    }
+
+    pub(crate) fn refresh_open_bash_detail_tail(&self, view: &mut AgentView) {
+        if self.session_closed || !self.kernel_bash_supported() {
+            return;
+        }
+        if let Some(Overlay::Bash(bash_view)) = view.overlay.as_mut() {
+            if let Some((id, generation, lines)) = bash_view.take_tail_refresh() {
+                self.spawn_bash_tail_fetch(id, generation, lines);
+            }
+        }
     }
 
     /// Fetch one bash activity's output tail off the key loop (a stalled kernel must not freeze the

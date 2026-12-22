@@ -1184,11 +1184,28 @@ async fn run_agents_view_surface(
                     }
                 }
                 UiInput::PersistentShellsLoaded(data) => {
-                    if let Some(data) = data {
-                        mode.apply_persistent_shells(data);
+                    let rows_moved = data.is_some_and(|data| mode.apply_persistent_shells(data));
+                    if rows_moved {
+                        if let Some((id, generation, lines)) = mode
+                            .shell_view
+                            .as_mut()
+                            .and_then(crate::bash_view::BashView::take_tail_refresh)
+                        {
+                            persistent_shells::spawn_tail(
+                                client.clone(),
+                                ui_tx.clone(),
+                                id,
+                                generation,
+                                lines,
+                            );
+                        }
                     }
                     shells_fetch_at = Some(
-                        tokio::time::Instant::now() + crate::interactive::ACTIVITY_POLL_INTERVAL,
+                        tokio::time::Instant::now()
+                            + mode.shell_view.as_ref().map_or(
+                                crate::interactive::ACTIVITY_POLL_INTERVAL,
+                                crate::bash_view::BashView::poll_interval,
+                            ),
                     );
                 }
                 UiInput::PersistentShellTail {
@@ -1381,6 +1398,19 @@ async fn run_agents_view_surface(
                     } => {
                         shells_fetch_at = None;
                         persistent_shells::spawn_list_fetch(&client, ui_tx.clone());
+                        if let Some((id, generation, lines)) = mode
+                            .shell_view
+                            .as_mut()
+                            .and_then(crate::bash_view::BashView::take_tail_refresh)
+                        {
+                            persistent_shells::spawn_tail(
+                                client.clone(),
+                                ui_tx.clone(),
+                                id,
+                                generation,
+                                lines,
+                            );
+                        }
                     }
                     () = async {
                         match activity_fetch_at {
