@@ -374,9 +374,17 @@ fn orchestrator_section(settings: &SettingsManager) -> String {
         "await rlm.orchestrate.delegate({})",
         delegate_args.join(", ")
     );
-    format!(
-        "# Planner-executor orchestration\n\n+         1. Answer questions, reviews, explanations, and trivial single-step changes directly in this session without spawning a child.\n+         2. For multi-step edits, refactors, debugging, or build/test loops: inspect files read-only first, write a concise concrete plan (steps, file paths, verification commands, and `replan_if` triggers), then delegate execution via `{call}`.\n+         3. Once a plan is delegated, let the persistent executor perform workspace edits and test runs; read its reply with `await rlm.orchestrate.report()` (`DONE`, `REPLAN`, or `CHECKPOINT`), revise and re-delegate to the same executor to keep both prompt caches warm, and call `await rlm.orchestrate.stop()` before switching to an unrelated task."
-    )
+    [
+        "# Planner-executor orchestration (ACTIVE)",
+        "",
+        "This session is the **planner**. Delegate execution to the persistent `rlm.orchestrate` executor instead of doing heavy tool work here:",
+        "1. **Answer directly** only for pure questions, explanations, short reviews, or trivial 1-file / 1-command lookups.",
+        &format!(
+            "2. **Delegate early** for any task involving code edits, refactors, CI/log triage, debugging, test/build runs, or inspecting >3 files: spend at most 1-2 quick read-only calls to orient, then send a concise plan (goal, target paths/commands, verification, `replan_if` triggers) via `{call}`."
+        ),
+        "3. **Keep the split**: do not run test suites, bulk file reads, or workspace edits on the planner once a task qualifies; let the persistent executor run them on its warm cache, inspect its reply with `await rlm.orchestrate.report()` (`DONE`, `REPLAN`, `CHECKPOINT`), steer/revise on the same executor to keep both prompt caches warm, and call `await rlm.orchestrate.stop()` only when switching to an unrelated task.",
+    ]
+    .join("\n")
 }
 
 fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -> String {
@@ -935,6 +943,7 @@ mod tests {
         assert!(seg.text.contains("model=\"litellm/gemini-helium\""));
         assert!(seg.text.contains("thinking=\"high\""));
         assert!(seg.text.contains("review_every=8"));
+        assert!(!seg.text.contains("\n+"), "no stray diff markers in prompt");
         assert_eq!(
             default_breakdown.cached_prefix_len, root_breakdown.cached_prefix_len,
             "enabling orchestrator must not perturb the cached static prefix"
