@@ -635,6 +635,22 @@ impl SettingsManager {
             .filter(|m| !m.is_empty())
     }
 
+    /// Merged planner-executor orchestrator settings (`orchestrator`).
+    #[must_use]
+    pub fn get_orchestrator(&self) -> super::types::OrchestratorSettings {
+        self.merged.orchestrator.clone().unwrap_or_default()
+    }
+
+    /// Whether opt-in planner-executor orchestration (`orchestrator.enabled`) is active.
+    #[must_use]
+    pub fn get_orchestrator_enabled(&self) -> bool {
+        self.merged
+            .orchestrator
+            .as_ref()
+            .and_then(|o| o.enabled)
+            .unwrap_or(false)
+    }
+
     #[must_use]
     pub fn get_auxiliary_model(&self) -> Option<&str> {
         self.merged.auxiliary_model.as_deref()

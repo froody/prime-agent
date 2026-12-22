@@ -75,6 +75,19 @@ impl ThinkingLevelSetting {
             ThinkingLevelSetting::Max => pa_types::ai::ModelThinkingLevel::Max,
         }
     }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThinkingLevelSetting::Off => "off",
+            ThinkingLevelSetting::Minimal => "minimal",
+            ThinkingLevelSetting::Low => "low",
+            ThinkingLevelSetting::Medium => "medium",
+            ThinkingLevelSetting::High => "high",
+            ThinkingLevelSetting::Xhigh => "xhigh",
+            ThinkingLevelSetting::Max => "max",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,6 +337,23 @@ pub struct FactorySettings {
     pub enabled: Option<bool>,
 }
 
+/// Opt-in planner-executor orchestration (`rlm.orchestrate`) for root sessions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestratorSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Default executor model selector (`"provider/model-id"` or bare id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_model: Option<String>,
+    /// Optional thinking level for the executor child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_thinking: Option<ThinkingLevelSetting>,
+    /// Optional checkpoint cadence (steps/tool calls) passed to `rlm.orchestrate.delegate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_every: Option<u32>,
+}
+
 /// Wake-row routing mode for `agentInbox`:
 /// - `auto` (default): buffer notices in the held, coalescing inbox store,
 ///   showing 1–2 items inline in the wake row (and marking them read) when
@@ -443,6 +473,7 @@ pub struct Settings {
     pub prompt_cache_keepalive: Option<bool>,
     pub agent_traces: Option<AgentTracesSettings>,
     pub factory: Option<FactorySettings>,
+    pub orchestrator: Option<OrchestratorSettings>,
     pub agent_inbox: Option<AgentInboxSettings>,
     pub telemetry: Option<TelemetrySettings>,
     pub branch_summary: Option<BranchSummarySettings>,

@@ -494,4 +494,18 @@ impl SettingsManager {
             .enabled = Some(enabled);
         self.save_global_scope(&["factory.enabled"])
     }
+
+    /// `orchestrator.enabled` setter: persists the planner-executor opt-in gate to the global
+    /// scope while preserving sibling `orchestrator` keys (`executorModel`, etc.).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the global settings scope cannot be saved.
+    pub fn set_orchestrator_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.global_mut()
+            .orchestrator
+            .get_or_insert_with(Default::default)
+            .enabled = Some(enabled);
+        self.save_global_scope(&["orchestrator.enabled"])
+    }
 }

@@ -277,6 +277,18 @@ pub trait ClientSettings: Send + Sync {
     /// Returns an error when opening or persisting the settings store
     /// fails.
     fn set_factory_enabled(&self, enabled: bool) -> Result<()>;
+    /// `orchestrator.enabled` (planner-executor orchestration gate; unset reads as disabled).
+    fn orchestrator_enabled(&self) -> bool {
+        false
+    }
+    /// Persists `orchestrator.enabled` to the global scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when opening or persisting the settings store fails.
+    fn set_orchestrator_enabled(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
     /// `chatDetail` (`overview`/`details`/`all`; TS #2709 default
     /// `details`): the conversation-detail level the chat starts at.
     /// `chatDetail` (`overview`/`details`/`all`; the default reads as
@@ -562,6 +574,12 @@ impl ClientSettings for ThemeStubSettings {
         false
     }
     fn set_factory_enabled(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn orchestrator_enabled(&self) -> bool {
+        false
+    }
+    fn set_orchestrator_enabled(&self, _enabled: bool) -> Result<()> {
         Ok(())
     }
     fn chat_detail(&self) -> String {

@@ -500,6 +500,48 @@ impl SessionUi {
                     _ => self.error_row("Usage: /factory [on|off|status]", view),
                 }
             }
+            "orchestrate" => {
+                let Some(settings) = &self.client_settings else {
+                    self.note("/orchestrate is not available in this client yet", view);
+                    return Ok(());
+                };
+                match resolved.args.trim().to_lowercase().as_str() {
+                    "on" => {
+                        if let Err(error) = settings.set_orchestrator_enabled(true) {
+                            self.error_row(&format!("{error:#}"), view);
+                            return Ok(());
+                        }
+                        self.note(
+                            "Orchestrator mode enabled (takes effect on new sessions via /new).",
+                            view,
+                        );
+                    }
+                    "off" => {
+                        if let Err(error) = settings.set_orchestrator_enabled(false) {
+                            self.error_row(&format!("{error:#}"), view);
+                            return Ok(());
+                        }
+                        self.note(
+                            "Orchestrator mode disabled (takes effect on new sessions via /new).",
+                            view,
+                        );
+                    }
+                    "" | "status" => {
+                        if settings.orchestrator_enabled() {
+                            self.note(
+                                "Orchestrator mode is enabled. Run /orchestrate off to disable it.",
+                                view,
+                            );
+                        } else {
+                            self.note(
+                                "Orchestrator mode is disabled (off by default). Run /orchestrate on to enable it.",
+                                view,
+                            );
+                        }
+                    }
+                    _ => self.error_row("Usage: /orchestrate [on|off|status]", view),
+                }
+            }
             // `/telemetry [status|on|off]`: the report (on/off and why, the
             // endpoint, the installation id), or the persisted switch the
             // running telemetry clients re-read at their next send.

@@ -32,6 +32,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "promptCacheKeepalive",
     "agentTraces",
     "factory",
+    "orchestrator",
     "telemetry",
     "branchSummary",
     "retry",

@@ -461,6 +461,13 @@ impl ClientSettings for CliClientSettings {
         bool
     );
     setting!(
+        orchestrator_enabled,
+        set_orchestrator_enabled,
+        get_orchestrator_enabled,
+        set_orchestrator_enabled,
+        bool
+    );
+    setting!(
         warnings_anthropic_extra_usage,
         set_warnings_anthropic_extra_usage,
         get_warnings_anthropic_extra_usage,
@@ -618,6 +625,21 @@ mod tests {
             std::fs::read_to_string(agent_dir.join("settings.json")).expect("settings file");
         let value: serde_json::Value = serde_json::from_str(&content).expect("parse");
         assert_eq!(value["factory"]["enabled"], false);
+
+        assert!(!settings.orchestrator_enabled());
+        settings
+            .set_orchestrator_enabled(true)
+            .expect("orchestrator enabled");
+        assert!(settings.orchestrator_enabled());
+        let content =
+            std::fs::read_to_string(agent_dir.join("settings.json")).expect("settings file");
+        let value: serde_json::Value = serde_json::from_str(&content).expect("parse");
+        assert_eq!(value["orchestrator"]["enabled"], true);
+        assert_eq!(value["theme"], "dark", "the write leaves the other keys");
+        settings
+            .set_orchestrator_enabled(false)
+            .expect("orchestrator disabled");
+        assert!(!settings.orchestrator_enabled());
     }
 
     /// Getters read the parsed settings once: an edit behind the cache stays

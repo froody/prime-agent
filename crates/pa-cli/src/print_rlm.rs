@@ -1074,9 +1074,16 @@ impl RlmSubagentHost for InlineHost {
                     thinking,
                 )
             } else {
+                let subagent_default = (request.model.is_none()
+                    && request.kind == RlmSpawnKind::Subagent)
+                    .then(|| {
+                        pa_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir)
+                            .get_subagent_default_model()
+                    })
+                    .flatten();
                 let selector = pa_daemon::rlm_child_model::resolve_child_model_unchecked(
                     &config.agent_dir,
-                    request.model.as_deref(),
+                    request.model.as_deref().or(subagent_default.as_deref()),
                     node.model_selector.lock().unwrap().as_deref(),
                     "subagent",
                 )

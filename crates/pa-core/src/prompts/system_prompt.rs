@@ -244,6 +244,20 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         ));
     }
 
+    if has_ipython
+        && options.can_spawn
+        && options.rlm_depth == 0
+        && options.factory_child.is_none()
+        && !options.refine_child
+        && options.settings.get_orchestrator_enabled()
+    {
+        segments.push(PromptSegment::dynamic_segment(
+            "orchestrator",
+            "orchestrator settings",
+            orchestrator_section(options.settings),
+        ));
+    }
+
     let appended = options.resources.append_system_prompt.join("\n\n");
     if !appended.is_empty() {
         segments.push(PromptSegment::dynamic_segment(
@@ -335,6 +349,34 @@ fn subagent_effort_section(effort: pa_types::ai::SubagentEffort) -> Option<Strin
         }
     };
     Some(format!("# Subagent effort: {effort}\n\n{body}"))
+}
+
+fn orchestrator_section(settings: &SettingsManager) -> String {
+    let config = settings.get_orchestrator();
+    let executor_model = config
+        .executor_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| settings.get_subagent_default_model());
+    let mut delegate_args = vec!["plan".to_string()];
+    if let Some(model) = executor_model.as_deref() {
+        delegate_args.push(format!("model={model:?}"));
+    }
+    if let Some(thinking) = config.executor_thinking {
+        delegate_args.push(format!("thinking={:?}", thinking.as_str()));
+    }
+    if let Some(review_every) = config.review_every.filter(|&n| n > 0) {
+        delegate_args.push(format!("review_every={review_every}"));
+    }
+    let call = format!(
+        "await rlm.orchestrate.delegate({})",
+        delegate_args.join(", ")
+    );
+    format!(
+        "# Planner-executor orchestration\n\n+         1. Answer questions, reviews, explanations, and trivial single-step changes directly in this session without spawning a child.\n+         2. For multi-step edits, refactors, debugging, or build/test loops: inspect files read-only first, write a concise concrete plan (steps, file paths, verification commands, and `replan_if` triggers), then delegate execution via `{call}`.\n+         3. Once a plan is delegated, let the persistent executor perform workspace edits and test runs; read its reply with `await rlm.orchestrate.report()` (`DONE`, `REPLAN`, or `CHECKPOINT`), revise and re-delegate to the same executor to keep both prompt caches warm, and call `await rlm.orchestrate.stop()` before switching to an unrelated task."
+    )
 }
 
 fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -> String {
@@ -852,5 +894,67 @@ mod tests {
             ["core", "usage", "opinionated", "model-prompts", "packages"],
             "extras are the last static segment, directly before the dynamic tail"
         );
+    }
+
+    #[test]
+    fn orchestrator_segment_only_activates_on_enabled_root_sessions() {
+        let mut fixture = Fixture::new();
+        // Disabled by default: no orchestrator segment.
+        let mut default_opts = fixture.options();
+        default_opts.can_spawn = true;
+        let default_breakdown = system_prompt_breakdown(&default_opts);
+        assert!(
+            !default_breakdown
+                .segments
+                .iter()
+                .any(|s| s.name == "orchestrator"),
+            "orchestrator must stay absent when disabled"
+        );
+
+        fixture
+            .settings
+            .apply_overrides(&crate::settings::Settings {
+                orchestrator: Some(crate::settings::OrchestratorSettings {
+                    enabled: Some(true),
+                    executor_model: Some("litellm/gemini-helium".to_string()),
+                    executor_thinking: Some(crate::settings::ThinkingLevelSetting::High),
+                    review_every: Some(8),
+                }),
+                ..Default::default()
+            });
+
+        let mut root_opts = fixture.options();
+        root_opts.can_spawn = true;
+        let root_breakdown = system_prompt_breakdown(&root_opts);
+        let seg = root_breakdown
+            .segments
+            .iter()
+            .find(|s| s.name == "orchestrator")
+            .expect("enabled root session gets orchestrator segment");
+        assert_eq!(seg.kind, SegmentKind::Dynamic);
+        assert!(seg.text.contains("model=\"litellm/gemini-helium\""));
+        assert!(seg.text.contains("thinking=\"high\""));
+        assert!(seg.text.contains("review_every=8"));
+        assert_eq!(
+            default_breakdown.cached_prefix_len, root_breakdown.cached_prefix_len,
+            "enabling orchestrator must not perturb the cached static prefix"
+        );
+
+        // Depth-1 children must not receive the orchestrator segment.
+        let mut child = fixture.options();
+        child.can_spawn = true;
+        child.rlm_depth = 1;
+        assert!(!system_prompt_breakdown(&child)
+            .segments
+            .iter()
+            .any(|s| s.name == "orchestrator"));
+
+        // Sessions that cannot spawn must not receive it either.
+        let mut no_spawn = fixture.options();
+        no_spawn.can_spawn = false;
+        assert!(!system_prompt_breakdown(&no_spawn)
+            .segments
+            .iter()
+            .any(|s| s.name == "orchestrator"));
     }
 }

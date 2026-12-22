@@ -190,3 +190,78 @@ async fn a_refine_child_never_inherits_the_effort() {
         "the refine child carries no effort layer: {config}"
     );
 }
+
+#[tokio::test]
+async fn subagent_default_model_applies_only_to_unpinned_subagent_spawns() {
+    let agent_dir = tempfile::TempDir::new().unwrap();
+    let cwd = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        agent_dir.path().join("models.json"),
+        json!({
+            "providers": {
+                "test-provider": {
+                    "baseUrl": "http://localhost:9",
+                    "apiKey": "test-key",
+                    "api": "openai-completions",
+                    "models": [
+                        { "id": "planner", "name": "Planner", "contextWindow": 1000, "maxTokens": 100 },
+                        { "id": "executor", "name": "Executor", "contextWindow": 1000, "maxTokens": 100 }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.path().join("settings.json"),
+        json!({ "subagentDefaultModel": "test-provider/executor" }).to_string(),
+    )
+    .unwrap();
+
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let sock_dir = crate::test_support::restricted_temp_dir();
+    let socket = sock_dir.path().join("supervisor.sock");
+    recording_supervisor(sock_dir, socket.clone(), seen_tx).await;
+    let link = Arc::new(crate::supervisor_link::SupervisorLink::new(socket));
+    let sessions = SupervisorChildSessions::new(
+        link,
+        agent_dir.path().to_path_buf(),
+        "parent-live".to_string(),
+        Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+            agent_dir.path().to_path_buf(),
+            /*telemetry_disabled*/ true,
+        )),
+        String::new(),
+    );
+    sessions.set_identity(ParentIdentity {
+        model: Some("test-provider/planner".to_string()),
+        cwd: Some(cwd.path().to_string_lossy().to_string()),
+        ..ParentIdentity::with_default_depth()
+    });
+
+    // 1. Unpinned subagent spawn uses subagentDefaultModel.
+    sessions
+        .spawn(spawn_request("default-child", None))
+        .await
+        .expect("default spawn");
+    let c1 = seen_rx.recv().await.expect("create 1")["config"].clone();
+    assert_eq!(c1["provider"], "test-provider");
+    assert_eq!(c1["model"], "executor");
+
+    // 2. Explicit model overrides subagentDefaultModel.
+    let mut pinned = spawn_request("pinned-child", None);
+    pinned.model = Some("test-provider/planner".to_string());
+    sessions.spawn(pinned).await.expect("pinned spawn");
+    let c2 = seen_rx.recv().await.expect("create 2")["config"].clone();
+    assert_eq!(c2["provider"], "test-provider");
+    assert_eq!(c2["model"], "planner");
+
+    // 3. Refine spawn ignores subagentDefaultModel and inherits parent.
+    let mut refine = spawn_request("refine-child", None);
+    refine.kind = RlmSpawnKind::Refine;
+    sessions.spawn(refine).await.expect("refine spawn");
+    let c3 = seen_rx.recv().await.expect("create 3")["config"].clone();
+    assert_eq!(c3["provider"], "test-provider");
+    assert_eq!(c3["model"], "planner");
+}

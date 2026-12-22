@@ -75,6 +75,7 @@ pub(super) async fn wait_for_prompt_state(
 async fn resolve_child_model_allowlisted(
     this: &SupervisorChildSessionsInner,
     reference: Option<&str>,
+    use_subagent_default: bool,
     surface: &'static str,
     target: &str,
 ) -> Result<String> {
@@ -82,14 +83,24 @@ async fn resolve_child_model_allowlisted(
     let cwd = identity.cwd.clone().unwrap_or_else(|| "/".to_string());
     let load_cwd = cwd.clone();
     let agent_dir = this.agent_dir.clone();
-    let allowlist = tokio::task::spawn_blocking(move || {
-        crate::model_allowlist::load(Path::new(&load_cwd), &agent_dir)
+    let load_subagent_default = use_subagent_default && reference.is_none();
+    let (allowlist, subagent_default) = tokio::task::spawn_blocking(move || {
+        let cwd_path = Path::new(&load_cwd);
+        let allowlist = crate::model_allowlist::load(cwd_path, &agent_dir);
+        let default_model = load_subagent_default
+            .then(|| {
+                pa_core::settings::SettingsManager::create(cwd_path, &agent_dir)
+                    .get_subagent_default_model()
+            })
+            .flatten();
+        (allowlist, default_model)
     })
     .await
     .context("the allowlist load task join failed")?;
+    let effective_reference = reference.or(subagent_default.as_deref());
     match resolve_child_model(
         &this.agent_dir,
-        reference,
+        effective_reference,
         identity.model.as_deref(),
         target,
         &allowlist,
@@ -224,13 +235,20 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         .await
                         .context("the decision selector load task join failed")?
                         .map_err(anyhow::Error::msg)?;
-                        resolve_child_model_allowlisted(&this, Some(&selector), "spawn", "subagent")
-                            .await?
+                        resolve_child_model_allowlisted(
+                            &this,
+                            Some(&selector),
+                            false,
+                            "spawn",
+                            "subagent",
+                        )
+                        .await?
                     }
                     RlmSpawnKind::Subagent | RlmSpawnKind::Refine => {
                         resolve_child_model_allowlisted(
                             &this,
                             request.model.as_deref(),
+                            request.kind == RlmSpawnKind::Subagent,
                             "spawn",
                             "subagent",
                         )
@@ -508,6 +526,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
             let model = resolve_child_model_allowlisted(
                 &this,
                 request.model.as_deref(),
+                false,
                 "create_session",
                 "top-level session",
             )
